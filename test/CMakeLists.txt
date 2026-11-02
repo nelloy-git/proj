@@ -1,0 +1,56 @@
+# Every test is a standalone gtest binary. Tests link ebe_headers (not ebe) so that the fast test loop does not
+# have to build flatbuffers; switch to `ebe` for tests that exercise the compiled library.
+set(EBE_TESTS
+    MpmcRingTest
+    MpmcQueueTest
+    SubscriberTest
+    EventBusTest
+    CApiTest
+    RegistryTest
+    EventNameRegistryTest
+    SchemaRegistryTest
+    EventRegistryTest
+)
+
+foreach(test IN LISTS EBE_TESTS)
+    add_executable(${test} "${CMAKE_CURRENT_SOURCE_DIR}/${test}.cpp")
+    target_link_libraries(${test}
+        PRIVATE
+            ebe_headers
+            GTest::gmock
+            GTest::gtest_main
+    )
+    # One ctest entry per binary: the gtest binary reports its own per-test results on failure.
+    add_test(NAME ${test} COMMAND ${test})
+endforeach()
+
+# Test-only FlatBuffers schemas: they exercise the payload path without leaking test types into schema/.
+file(GLOB EBE_TEST_SCHEMAS CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/schema/*.fbs")
+build_flatbuffers("${EBE_TEST_SCHEMAS}" "" FbTestSchemas "" "${CMAKE_CURRENT_BINARY_DIR}/schema" "" "")
+
+add_library(ebe_test_schemas INTERFACE)
+target_include_directories(ebe_test_schemas
+    INTERFACE
+        "${CMAKE_CURRENT_BINARY_DIR}/schema"
+)
+add_dependencies(ebe_test_schemas FbTestSchemas)
+
+# Tests that go through the compiled library and the FlatBuffers payload path.
+foreach(test IN ITEMS EventBusTest CApiTest)
+    target_link_libraries(${test}
+        PRIVATE
+            ebe
+            ebe_test_schemas
+    )
+endforeach()
+
+# The public C header must stay valid C: compile it as C11, not as C++.
+add_library(ebe_c_api_header_check OBJECT "${CMAKE_CURRENT_SOURCE_DIR}/c_api_header_check.c")
+target_include_directories(ebe_c_api_header_check PRIVATE "${CMAKE_SOURCE_DIR}/include")
+set_target_properties(ebe_c_api_header_check PROPERTIES
+    C_STANDARD 11
+    C_STANDARD_REQUIRED ON
+)
+
+# Aggregate target: `cmake --build --preset tests` builds only the test binaries.
+add_custom_target(Tests DEPENDS ${EBE_TESTS} ebe_c_api_header_check)

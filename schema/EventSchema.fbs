@@ -1,0 +1,4 @@
+table EventScheme {
+    id:ulong;
+    subscribers:[ulong];
+} 

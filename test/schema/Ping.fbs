@@ -1,0 +1,12 @@
+// Test-only schema. The file identifier is what lets ebe::EventBus tell a Ping payload from a Pong payload:
+// the FlatBuffers verifier alone only proves that a buffer is structurally valid, and both tables have the same
+// layout.
+
+namespace ebe.test;
+
+table Ping {
+    value:int;
+}
+
+root_type Ping;
+file_identifier "PING";

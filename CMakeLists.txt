@@ -1,0 +1,32 @@
+cmake_minimum_required(VERSION 4.0)
+
+set(CMAKE_MODULE_PATH ${CMAKE_MODULE_PATH} "${CMAKE_CURRENT_LIST_DIR}/cmake/")
+
+set(CMAKE_CXX_STANDARD 26)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+set(VERIFY_INTERFACE_HEADER_SETS ON)
+
+project(EventBasedExecution LANGUAGES C CXX)
+
+# Third-party dependencies
+set(FLATBUFFERS_INSTALL OFF CACHE BOOL "" FORCE)
+set(FLATBUFFERS_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/3rd_party/flatbuffers" "${CMAKE_BINARY_DIR}/flatbuffers")
+
+set(BUILD_GMOCK ON CACHE BOOL "" FORCE)
+set(INSTALL_GTEST OFF CACHE BOOL "" FORCE)
+add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/3rd_party/googletest" "${CMAKE_BINARY_DIR}/googletest")
+
+# Header-only part of the library: targets that only need the headers link this instead of `ebe`.
+add_library(ebe_headers INTERFACE)
+target_include_directories(ebe_headers
+    INTERFACE
+        "${CMAKE_CURRENT_SOURCE_DIR}/include"
+)
+
+enable_testing()
+
+add_subdirectory(schema)
+add_subdirectory(src)
+add_subdirectory(test)

@@ -1,0 +1,10 @@
+// Test-only schema, see Ping.fbs.
+
+namespace ebe.test;
+
+table Pong {
+    value:int;
+}
+
+root_type Pong;
+file_identifier "PONG";
