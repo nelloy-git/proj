@@ -1,8 +1,7 @@
 #pragma once
 
-#include "TransparentStringHash.hpp"
-
 #include "../Id.hpp"
+#include "TransparentStringHash.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -18,44 +17,47 @@ namespace ebe::impl {
 /// Interns event names into dense `EventNameId`s.
 ///
 /// This is a plain data structure: it performs no locking. Callers that share an instance between
-/// threads must serialise access themselves (EventRegistry does so with its own mutex).
+/// threads must serialize access themselves (EventRegistry does so with its own mutex).
 class EventNameRegistry {
 public:
-    /// Interns `name` and returns its handle.
+    /// Adds `name` and returns its handle.
     ///
-    /// Idempotent: interning the same name twice returns the same identifier.
+    /// Not idempotent: an already interned name is rejected. Callers that only need the existing
+    /// handle must use find().
     ///
-    /// @return std::nullopt if `name` is empty or the identifier space is exhausted.
-    [[nodiscard]] std::optional<EventNameId> intern(std::string_view name) {
+    /// @return std::nullopt if `name` is empty, already interned, or the identifier space is
+    ///         exhausted.
+    [[nodiscard]] std::optional<EventNameId> add(std::string_view name) {
         if (name.empty()) {
             return std::nullopt;
         }
 
-        if (const auto it = name2id.find(name); it != name2id.end()) {
-            return it->second;
+        if (name2id.contains(name)) {
+            return std::nullopt;
         }
 
         if (nextId == std::numeric_limits<std::uint64_t>::max()) {
             return std::nullopt;
         }
 
-        const auto id = EventNameId{nextId++};
-        name2id.emplace(std::string{name}, id);
-        id2name.emplace(id.value, std::string{name});
-        return id;
+        const auto nameId = EventNameId{nextId++};
+        const auto it     = name2id.emplace(std::string{name}, nameId).first;
+        id2name.emplace(nameId, it->first);
+        return nameId;
     }
 
-    /// Removes an interned name.
+    /// Removes the name by id and returns its.
     ///
     /// @return false if the name is unknown.
-    [[nodiscard]] bool release(EventNameId id) {
-        const auto it = id2name.find(id.value);
+    [[nodiscard]] bool remove(EventNameId id) {
+        const auto it = id2name.find(id);
         if (it == id2name.end()) {
             return false;
         }
 
-        name2id.erase(it->second);
+        const std::string_view name = it->second;
         id2name.erase(it);
+        name2id.erase(name);
         return true;
     }
 
@@ -70,22 +72,31 @@ public:
 
     /// @return the interned name behind `id`, or std::nullopt.
     [[nodiscard]] std::optional<std::string> name(EventNameId id) const {
-        const auto it = id2name.find(id.value);
+        const auto it = id2name.find(id);
         if (it == id2name.end()) {
             return std::nullopt;
         }
-        return it->second;
+        return std::string{it->second};
     }
 
     [[nodiscard]] std::size_t size() const {
         return name2id.size();
     }
 
+    EventNameRegistry() = default;
+
+    // `id2name` holds non-owning views into the keys owned by `name2id`, so a copy would leave them
+    // dangling. Moving is safe: node-based containers keep references valid.
+    EventNameRegistry(const EventNameRegistry&)            = delete;
+    EventNameRegistry& operator=(const EventNameRegistry&) = delete;
+    EventNameRegistry(EventNameRegistry&&)                 = default;
+    EventNameRegistry& operator=(EventNameRegistry&&)      = default;
+
 private:
     std::uint64_t nextId{1u};
 
     std::unordered_map<std::string, EventNameId, detail::TransparentStringHash, std::equal_to<>> name2id;
-    std::unordered_map<std::uint64_t, std::string>                                            id2name;
+    std::unordered_map<EventNameId, std::string_view>                                            id2name;
 };
 
 }  // namespace ebe::impl

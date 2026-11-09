@@ -58,6 +58,13 @@ public:
         return Capacity;
     }
 
+    /// @return the number of elements currently enqueued.
+    ///
+    /// The value is a snapshot: concurrent producers and consumers may change it immediately after the call.
+    [[nodiscard]] std::size_t size() const noexcept {
+        return ring_.size();
+    }
+
     /// True when the atomic operations used by the queue are native on this target, i.e. the queue is really
     /// lock-free. Guaranteed at compile time by the static_assert in MpmcRing.
     static constexpr bool isAlwaysLockFree() noexcept {

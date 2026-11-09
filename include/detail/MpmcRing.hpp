@@ -80,6 +80,14 @@ public:
         return Capacity;
     }
 
+    /// @return the number of slots claimed by producers but not yet claimed by consumers.
+    ///
+    /// The value is a snapshot: concurrent producers and consumers may change it immediately after the call.
+    /// It is derived from the two positions, so it costs no extra bookkeeping on the hot path.
+    [[nodiscard]] Index size() const noexcept {
+        return enqueuePos_.load(std::memory_order_acquire) - dequeuePos_.load(std::memory_order_acquire);
+    }
+
     /// True when the atomic operations used by the ring are native on this target, i.e. the ring is really
     /// lock-free. Guaranteed at compile time by the static_assert above.
     static constexpr bool isAlwaysLockFree() noexcept {

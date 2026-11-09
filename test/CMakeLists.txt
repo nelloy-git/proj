@@ -3,14 +3,18 @@
 set(EBE_TESTS
     MpmcRingTest
     MpmcQueueTest
-    SubscriberTest
-    EventBusTest
     CApiTest
     RegistryTest
     EventNameRegistryTest
     SchemaRegistryTest
     EventRegistryTest
+    SubscriberRoutesTest
 )
+
+# EventBusTest is optional while the new EventBus test suite is being written.
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/EventBusTest.cpp")
+    list(APPEND EBE_TESTS EventBusTest)
+endif()
 
 foreach(test IN LISTS EBE_TESTS)
     add_executable(${test} "${CMAKE_CURRENT_SOURCE_DIR}/${test}.cpp")
@@ -25,6 +29,9 @@ foreach(test IN LISTS EBE_TESTS)
 endforeach()
 
 # Test-only FlatBuffers schemas: they exercise the payload path without leaking test types into schema/.
+# --bfbs-gen-embed embeds the binary schema so the C API tests can register it and exercise host-side
+# verification.
+set(FLATBUFFERS_FLATC_SCHEMA_EXTRA_ARGS "--bfbs-gen-embed")
 file(GLOB EBE_TEST_SCHEMAS CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/schema/*.fbs")
 build_flatbuffers("${EBE_TEST_SCHEMAS}" "" FbTestSchemas "" "${CMAKE_CURRENT_BINARY_DIR}/schema" "" "")
 
@@ -37,11 +44,13 @@ add_dependencies(ebe_test_schemas FbTestSchemas)
 
 # Tests that go through the compiled library and the FlatBuffers payload path.
 foreach(test IN ITEMS EventBusTest CApiTest)
-    target_link_libraries(${test}
-        PRIVATE
-            ebe
-            ebe_test_schemas
-    )
+    if(TARGET ${test})
+        target_link_libraries(${test}
+            PRIVATE
+                ebe
+                ebe_test_schemas
+        )
+    endif()
 endforeach()
 
 # The public C header must stay valid C: compile it as C11, not as C++.

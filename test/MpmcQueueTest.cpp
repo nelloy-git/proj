@@ -123,6 +123,24 @@ TEST(MpmcQueueBasics, StartsEmpty) {
 
     int value = 0;
     EXPECT_FALSE(queue.tryPop(value));
+    EXPECT_EQ(queue.size(), 0u);
+}
+
+TEST(MpmcQueueBasics, ReportsSize) {
+    ebe::detail::MpmcQueue<int, 4> queue;
+
+    EXPECT_TRUE(queue.tryPush(1));
+    EXPECT_EQ(queue.size(), 1u);
+
+    EXPECT_TRUE(queue.tryPush(2));
+    EXPECT_EQ(queue.size(), 2u);
+
+    int value = 0;
+    ASSERT_TRUE(queue.tryPop(value));
+    EXPECT_EQ(queue.size(), 1u);
+
+    ASSERT_TRUE(queue.tryPop(value));
+    EXPECT_EQ(queue.size(), 0u);
 }
 
 TEST(MpmcQueueBasics, RoundTripsSingleElement) {

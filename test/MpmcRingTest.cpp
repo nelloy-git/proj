@@ -73,6 +73,28 @@ TEST(MpmcRingBasics, StartsEmpty) {
     Ring<8>::Ticket ticket;
 
     EXPECT_FALSE(ring.tryAcquireRead(ticket));
+    EXPECT_EQ(ring.size(), 0u);
+}
+
+TEST(MpmcRingBasics, ReportsSizeFromPositions) {
+    Ring<8>         ring;
+    Ring<8>::Ticket ticket;
+
+    ASSERT_TRUE(ring.tryAcquireWrite(ticket));
+    EXPECT_EQ(ring.size(), 1u) << "a claimed slot counts as enqueued";
+    ring.publishWrite(ticket);
+
+    ASSERT_TRUE(ring.tryAcquireWrite(ticket));
+    EXPECT_EQ(ring.size(), 2u);
+    ring.publishWrite(ticket);
+
+    ASSERT_TRUE(ring.tryAcquireRead(ticket));
+    EXPECT_EQ(ring.size(), 1u) << "a claimed read slot no longer counts";
+    ring.publishRead(ticket);
+
+    ASSERT_TRUE(ring.tryAcquireRead(ticket));
+    EXPECT_EQ(ring.size(), 0u);
+    ring.publishRead(ticket);
 }
 
 TEST(MpmcRingBasics, RoundTripsSingleElement) {

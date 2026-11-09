@@ -1,0 +1,8 @@
+namespace ebe.demo;
+
+table Ping {
+    value:int;
+}
+
+root_type Ping;
+file_identifier "PING";

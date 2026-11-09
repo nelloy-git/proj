@@ -26,16 +26,19 @@ TEST(RegistryNames, AssignsDistinctIds) {
     EXPECT_EQ(registry.eventNameCount(), 2u);
 }
 
-TEST(RegistryNames, IsIdempotent) {
+TEST(RegistryNames, RejectsDuplicateName) {
     Registry registry;
 
     const auto first  = registry.registerEventName("ping");
     const auto second = registry.registerEventName("ping");
 
     ASSERT_TRUE(first.has_value());
-    ASSERT_TRUE(second.has_value());
-    EXPECT_EQ(first->value, second->value);
+    EXPECT_FALSE(second.has_value());
     EXPECT_EQ(registry.eventNameCount(), 1u);
+
+    const auto found = registry.findEventName("ping");
+    ASSERT_TRUE(found.has_value());
+    EXPECT_EQ(found->value, first->value);
 }
 
 TEST(RegistryNames, RejectsEmptyName) {
@@ -93,16 +96,19 @@ TEST(RegistrySchemas, RegistersSchemaAndReturnsId) {
     EXPECT_EQ(descriptor->fileIdentifier, "PING");
 }
 
-TEST(RegistrySchemas, IsIdempotent) {
+TEST(RegistrySchemas, RejectsDuplicateSchema) {
     Registry registry;
 
     const auto first  = registry.registerSchema("Ping", 1u, "PING");
     const auto second = registry.registerSchema("Ping", 1u, "PING");
 
     ASSERT_TRUE(first.has_value());
-    ASSERT_TRUE(second.has_value());
-    EXPECT_EQ(first->value, second->value);
+    EXPECT_FALSE(second.has_value());
     EXPECT_EQ(registry.schemaCount(), 1u);
+
+    const auto found = registry.findSchema("Ping", 1u);
+    ASSERT_TRUE(found.has_value());
+    EXPECT_EQ(found->value, first->value);
 }
 
 TEST(RegistrySchemas, RejectsConflictingFileIdentifier) {
@@ -168,6 +174,25 @@ TEST(RegistrySchemas, RefusesToUnregisterSchemaInUse) {
     EXPECT_EQ(registry.schemaCount(), 0u);
 }
 
+TEST(RegistrySchemas, RefusesToUnregisterSchemaSharedByEvents) {
+    Registry registry;
+
+    const auto schema = registry.registerSchema("Ping", 1u, "PING");
+    ASSERT_TRUE(schema.has_value());
+    const auto ping = registry.registerEvent("ping", *schema);
+    const auto pong = registry.registerEvent("pong", *schema);
+    ASSERT_TRUE(ping.has_value());
+    ASSERT_TRUE(pong.has_value());
+
+    ASSERT_TRUE(registry.unregisterEvent(*ping));
+    EXPECT_FALSE(registry.unregisterSchema(*schema));
+    EXPECT_EQ(registry.schemaCount(), 1u);
+
+    ASSERT_TRUE(registry.unregisterEvent(*pong));
+    EXPECT_TRUE(registry.unregisterSchema(*schema));
+    EXPECT_EQ(registry.schemaCount(), 0u);
+}
+
 TEST(RegistrySchemas, RejectsUnknownSchema) {
     Registry registry;
 
@@ -183,10 +208,10 @@ TEST(RegistrySchemas, EventReferencesSchemaById) {
     const auto event = registry.registerEvent("ping", *schema);
     ASSERT_TRUE(event.has_value());
 
-    const auto descriptor = registry.describe(*event);
+    const auto descriptor = registry.describeEvent(*event);
     ASSERT_TRUE(descriptor.has_value());
-    ASSERT_TRUE(descriptor->schema.has_value());
-    EXPECT_EQ(descriptor->schema->value, schema->value);
+    ASSERT_TRUE(descriptor->schemaId.has_value());
+    EXPECT_EQ(descriptor->schemaId->value, schema->value);
 }
 
 TEST(RegistrySchemas, RegistersEventWithoutSchema) {
@@ -197,9 +222,9 @@ TEST(RegistrySchemas, RegistersEventWithoutSchema) {
     EXPECT_EQ(registry.eventCount(), 1u);
     EXPECT_EQ(registry.schemaCount(), 0u);
 
-    const auto descriptor = registry.describe(*event);
+    const auto descriptor = registry.describeEvent(*event);
     ASSERT_TRUE(descriptor.has_value());
-    EXPECT_FALSE(descriptor->schema.has_value());
+    EXPECT_FALSE(descriptor->schemaId.has_value());
 }
 
 TEST(RegistryEvents, RegistersEventAndInternsName) {
@@ -211,13 +236,13 @@ TEST(RegistryEvents, RegistersEventAndInternsName) {
     EXPECT_EQ(registry.eventNameCount(), 1u);
     EXPECT_EQ(registry.schemaCount(), 1u);
 
-    const auto descriptor = registry.describe(*event);
+    const auto descriptor = registry.describeEvent(*event);
     ASSERT_TRUE(descriptor.has_value());
-    EXPECT_EQ(descriptor->id, event->value);
-    EXPECT_EQ(descriptor->name, "ping");
-    ASSERT_TRUE(descriptor->schema.has_value());
+    EXPECT_EQ(descriptor->id.value, event->value);
+    EXPECT_EQ(descriptor->nameId, *registry.findEventName("ping"));
+    ASSERT_TRUE(descriptor->schemaId.has_value());
 
-    const auto schema = registry.describeSchema(*descriptor->schema);
+    const auto schema = registry.describeSchema(*descriptor->schemaId);
     ASSERT_TRUE(schema.has_value());
     EXPECT_EQ(schema->name, "Ping");
     EXPECT_EQ(schema->version, 1u);
@@ -258,7 +283,7 @@ TEST(RegistryEvents, FindsEventByName) {
 TEST(RegistryEvents, DescribesUnknownEvent) {
     Registry registry;
 
-    EXPECT_FALSE(registry.describe(EventId{42u}).has_value());
+    EXPECT_FALSE(registry.describeEvent(EventId{42u}).has_value());
 }
 
 TEST(RegistryEvents, UnregisterEventKeepsNameInterned) {
@@ -302,6 +327,50 @@ TEST(RegistryEvents, AllowsReusingNameAfterUnregisterEvent) {
     EXPECT_EQ(registry.eventCount(), 1u);
 }
 
+TEST(RegistryEvents, RejectsSameNameTwice) {
+    Registry registry;
+
+    const auto first  = registry.registerEvent("ping");
+    const auto second = registry.registerEvent("ping");
+    ASSERT_TRUE(first.has_value());
+    EXPECT_FALSE(second.has_value());
+    EXPECT_EQ(registry.eventCount(), 1u);
+    EXPECT_EQ(registry.eventNameCount(), 1u);
+
+    const auto found = registry.findEvent("ping");
+    ASSERT_TRUE(found.has_value());
+    EXPECT_EQ(found->value, first->value);
+}
+
+TEST(RegistryEvents, ReusesRegisteredSchema) {
+    Registry registry;
+
+    const auto first = registry.registerEvent("ping", "Ping", 1u, "PING");
+    ASSERT_TRUE(first.has_value());
+
+    const auto second = registry.registerEvent("pong", "Ping", 1u, "PING");
+    ASSERT_TRUE(second.has_value());
+    EXPECT_EQ(registry.eventCount(), 2u);
+    EXPECT_EQ(registry.schemaCount(), 1u);
+
+    const auto schema = registry.findSchema("Ping", 1u);
+    ASSERT_TRUE(schema.has_value());
+
+    const auto descriptor = registry.describeEvent(*second);
+    ASSERT_TRUE(descriptor.has_value());
+    ASSERT_TRUE(descriptor->schemaId.has_value());
+    EXPECT_EQ(descriptor->schemaId->value, schema->value);
+}
+
+TEST(RegistryEvents, RejectsConflictingSchemaOnRegisterEvent) {
+    Registry registry;
+
+    ASSERT_TRUE(registry.registerEvent("ping", "Ping", 1u, "PING").has_value());
+    EXPECT_FALSE(registry.registerEvent("pong", "Ping", 1u, "PONG").has_value());
+    EXPECT_EQ(registry.eventCount(), 1u);
+    EXPECT_EQ(registry.schemaCount(), 1u);
+}
+
 TEST(RegistryConcurrency, RegistersNamesFromManyThreads) {
     Registry registry;
 
@@ -322,6 +391,96 @@ TEST(RegistryConcurrency, RegistersNamesFromManyThreads) {
     }
 
     EXPECT_EQ(registry.eventNameCount(), static_cast<std::size_t>(NAMES));
+}
+
+// --- subscriber routes facade ----------------------------------------------------------------------
+
+namespace {
+
+using ebe::SubscriberId;
+using ebe::impl::ProcessFn;
+using ebe::impl::Result;
+
+Result noopProcess(void*, EventId, ebe::impl::Payload) {
+    return Result::COMPLETE;
+}
+
+/// Non-null object pointer: SubscriberRegistry rejects null subscribers.
+int dummyObject = 0;
+
+/// Registers the "ping" event.
+EventId registerPing(Registry& registry) {
+    return registry.registerEvent("ping").value();
+}
+
+}  // namespace
+
+TEST(RegistrySubscriberRoutes, SubscribeRequiresKnownEventAndSubscriber) {
+    Registry registry;
+
+    const auto event      = registerPing(registry);
+    const auto subscriber = registry.registerSubscriber(&dummyObject, noopProcess).value();
+
+    EXPECT_FALSE(registry.subscribe(EventId{42u}, subscriber));
+    EXPECT_FALSE(registry.subscribe(event, SubscriberId{42u}));
+    EXPECT_TRUE(registry.subscribe(event, subscriber));
+    EXPECT_FALSE(registry.subscribe(event, subscriber));
+    EXPECT_EQ(registry.subscriberCount(event), 1u);
+}
+
+TEST(RegistrySubscriberRoutes, UnsubscribeRequiresKnownEvent) {
+    Registry registry;
+
+    const auto event      = registerPing(registry);
+    const auto subscriber = registry.registerSubscriber(&dummyObject, noopProcess).value();
+    ASSERT_TRUE(registry.subscribe(event, subscriber));
+
+    EXPECT_FALSE(registry.unsubscribe(EventId{42u}, subscriber));
+    EXPECT_TRUE(registry.unsubscribe(event, subscriber));
+    EXPECT_FALSE(registry.unsubscribe(event, subscriber));
+    EXPECT_EQ(registry.subscriberCount(event), 0u);
+}
+
+TEST(RegistrySubscriberRoutes, UnregisterSubscriberDropsItsRoutes) {
+    Registry registry;
+
+    const auto event      = registerPing(registry);
+    const auto subscriber = registry.registerSubscriber(&dummyObject, noopProcess).value();
+    ASSERT_TRUE(registry.subscribe(event, subscriber));
+    ASSERT_EQ(registry.subscriberCount(event), 1u);
+
+    EXPECT_TRUE(registry.unregisterSubscriber(subscriber));
+    EXPECT_EQ(registry.subscriberCount(event), 0u);
+    EXPECT_TRUE(registry.subscribersOf(event).empty());
+}
+
+TEST(RegistrySubscriberRoutes, UnregisterEventDropsItsRoutes) {
+    Registry registry;
+
+    const auto event      = registerPing(registry);
+    const auto subscriber = registry.registerSubscriber(&dummyObject, noopProcess).value();
+    ASSERT_TRUE(registry.subscribe(event, subscriber));
+    ASSERT_EQ(registry.subscriberCount(event), 1u);
+
+    ASSERT_TRUE(registry.unregisterEvent(event).has_value());
+    EXPECT_EQ(registry.subscriberCount(event), 0u);
+    EXPECT_TRUE(registry.subscribersOf(event).empty());
+}
+
+TEST(RegistrySubscriberRoutes, SubscribersOfReturnsCopy) {
+    Registry registry;
+
+    const auto event      = registerPing(registry);
+    const auto subscriber = registry.registerSubscriber(&dummyObject, noopProcess).value();
+    ASSERT_TRUE(registry.subscribe(event, subscriber));
+
+    const auto subscribers = registry.subscribersOf(event);
+    ASSERT_EQ(subscribers.size(), 1u);
+    EXPECT_EQ(subscribers.front().value, subscriber.value);
+
+    ASSERT_TRUE(registry.unsubscribe(event, subscriber));
+    EXPECT_EQ(subscribers.size(), 1u);
+    EXPECT_TRUE(registry.subscribersOf(event).empty());
 }
 
 }  // namespace

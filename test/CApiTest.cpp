@@ -7,6 +7,7 @@
 #include <gtest/gtest.h>
 
 #include <cstdint>
+#include <cstring>
 #include <vector>
 
 namespace {
@@ -46,6 +47,18 @@ ebe_buffer asBuffer(const flatbuffers::DetachedBuffer& buffer) {
     return ebe_buffer{buffer.data(), static_cast<std::uint64_t>(buffer.size())};
 }
 
+/// Builds the schema description for a generated type, including its embedded binary schema.
+template <typename T>
+ebe_schema_info schemaInfo(const char* name, std::uint32_t version, const char* fileIdentifier) {
+    ebe_schema_info info{};
+    info.name            = name;
+    info.version         = version;
+    info.file_identifier = fileIdentifier;
+    info.bfbs            = T::BinarySchema::data();
+    info.bfbs_size       = T::BinarySchema::size();
+    return info;
+}
+
 /// Owns a bus for the duration of a test.
 class BusHandle {
 public:
@@ -66,6 +79,21 @@ private:
     ebe_bus* bus_;
 };
 
+/// Registers the Ping schema and the Ping event.
+struct Fixture {
+    BusHandle     bus;
+    ebe_schema_id schema{0};
+    ebe_event_id  event{0};
+
+    Fixture() {
+        const auto info = schemaInfo<ebe::test::Ping>("Ping", 1, "PING");
+        EXPECT_EQ(ebe_register_schema(bus.get(), &info, &schema), EBE_STATUS_OK);
+        EXPECT_EQ(ebe_register_event(bus.get(), "Ping", schema, &event), EBE_STATUS_OK);
+    }
+};
+
+}  // namespace
+
 TEST(CApi, ReportsAbiVersion) {
     EXPECT_EQ(ebe_abi_version(), EBE_ABI_VERSION);
 }
@@ -77,122 +105,517 @@ TEST(CApi, CreatesAndDestroysBus) {
 }
 
 TEST(CApi, RejectsNullArguments) {
-    ebe_event_id        event      = 0;
-    ebe_subscriber_id   subscriber = 0;
-    ebe_dispatch_report report{};
+    ebe_event_name_id     name       = 0;
+    ebe_schema_id         schema     = 0;
+    ebe_event_id          event      = 0;
+    ebe_subscriber_id     subscriber = 0;
+    ebe_dispatch_report   report{};
+    ebe_event_descriptor  descriptor{};
+    uint32_t              present = 0;
+    uint64_t              count   = 0;
 
-    EXPECT_EQ(ebe_register_event(nullptr, "ebe.test.Ping", 1, "PING", &event), EBE_STATUS_INVALID_ARGUMENT);
+    EXPECT_EQ(ebe_register_event_name(nullptr, "Ping", &name), EBE_STATUS_INVALID_ARGUMENT);
+    const auto pingInfo = schemaInfo<ebe::test::Ping>("Ping", 1, "PING");
+    EXPECT_EQ(ebe_register_schema(nullptr, &pingInfo, &schema), EBE_STATUS_INVALID_ARGUMENT);
+    EXPECT_EQ(ebe_register_event(nullptr, "Ping", EBE_SCHEMA_NONE, &event), EBE_STATUS_INVALID_ARGUMENT);
     EXPECT_EQ(ebe_register_subscriber(nullptr, &onPing, nullptr, &subscriber), EBE_STATUS_INVALID_ARGUMENT);
     EXPECT_EQ(ebe_subscribe(nullptr, 1, 1), EBE_STATUS_INVALID_ARGUMENT);
     EXPECT_EQ(ebe_unsubscribe(nullptr, 1, 1), EBE_STATUS_INVALID_ARGUMENT);
     EXPECT_EQ(ebe_publish(nullptr, 1, ebe_buffer{}, &report), EBE_STATUS_INVALID_ARGUMENT);
+    EXPECT_EQ(ebe_describe_event(nullptr, 1, &descriptor), EBE_STATUS_INVALID_ARGUMENT);
+    EXPECT_EQ(ebe_has_event(nullptr, 1, &present), EBE_STATUS_INVALID_ARGUMENT);
+    EXPECT_EQ(ebe_has_subscriber(nullptr, 1, &present), EBE_STATUS_INVALID_ARGUMENT);
+    EXPECT_EQ(ebe_subscriber_count(nullptr, 1, &count), EBE_STATUS_INVALID_ARGUMENT);
+
+    ebe_result result = EBE_RESULT_COMPLETE;
+    EXPECT_EQ(ebe_execute_next(nullptr, &result), EBE_STATUS_INVALID_ARGUMENT);
+    EXPECT_EQ(ebe_execute_all(nullptr, &report), EBE_STATUS_INVALID_ARGUMENT);
+    EXPECT_EQ(ebe_pending_count(nullptr, &count), EBE_STATUS_INVALID_ARGUMENT);
+}
+
+TEST(CApi, RegistersSchemaAndEvent) {
+    BusHandle bus;
+    ASSERT_NE(bus.get(), nullptr);
+
+    ebe_schema_id schema = 0;
+    const auto    info   = schemaInfo<ebe::test::Ping>("Ping", 1, "PING");
+    ASSERT_EQ(ebe_register_schema(bus.get(), &info, &schema), EBE_STATUS_OK);
+    EXPECT_NE(schema, 0u);
+
+    ebe_event_id event = 0;
+    ASSERT_EQ(ebe_register_event(bus.get(), "Ping", schema, &event), EBE_STATUS_OK);
+    EXPECT_NE(event, 0u);
+
+    uint32_t present = 0;
+    ASSERT_EQ(ebe_has_event(bus.get(), event, &present), EBE_STATUS_OK);
+    EXPECT_EQ(present, 1u);
+
+    ebe_event_descriptor descriptor{};
+    ASSERT_EQ(ebe_describe_event(bus.get(), event, &descriptor), EBE_STATUS_OK);
+    EXPECT_EQ(descriptor.id, event);
+    EXPECT_EQ(descriptor.schema, schema);
+
+    ebe_event_id found = 0;
+    ASSERT_EQ(ebe_find_event(bus.get(), "Ping", &found), EBE_STATUS_OK);
+    EXPECT_EQ(found, event);
+
+    uint64_t count = 0;
+    ASSERT_EQ(ebe_event_count(bus.get(), &count), EBE_STATUS_OK);
+    EXPECT_EQ(count, 1u);
+    ASSERT_EQ(ebe_schema_count(bus.get(), &count), EBE_STATUS_OK);
+    EXPECT_EQ(count, 1u);
+}
+
+TEST(CApi, RegistersEventWithSchemaInOneCall) {
+    BusHandle bus;
+    ASSERT_NE(bus.get(), nullptr);
+
+    ebe_event_id event = 0;
+    const auto   info  = schemaInfo<ebe::test::Ping>("Ping", 1, "PING");
+    ASSERT_EQ(ebe_register_event_with_schema(bus.get(), "Ping", &info, &event), EBE_STATUS_OK);
+    EXPECT_NE(event, 0u);
+
+    ebe_event_descriptor descriptor{};
+    ASSERT_EQ(ebe_describe_event(bus.get(), event, &descriptor), EBE_STATUS_OK);
+    EXPECT_NE(descriptor.schema, EBE_SCHEMA_NONE);
+}
+
+TEST(CApi, RejectsDuplicateEvent) {
+    Fixture fixture;
+
+    ebe_event_id duplicate = 0;
+    EXPECT_EQ(ebe_register_event(fixture.bus.get(), "Ping", fixture.schema, &duplicate),
+              EBE_STATUS_ALREADY_EXISTS);
+}
+
+TEST(CApi, RejectsDuplicateEventName) {
+    BusHandle bus;
+    ASSERT_NE(bus.get(), nullptr);
+
+    ebe_event_name_id name = 0;
+    ASSERT_EQ(ebe_register_event_name(bus.get(), "Ping", &name), EBE_STATUS_OK);
+
+    ebe_event_name_id duplicate = 0;
+    EXPECT_EQ(ebe_register_event_name(bus.get(), "Ping", &duplicate), EBE_STATUS_ALREADY_EXISTS);
+
+    uint64_t count = 0;
+    ASSERT_EQ(ebe_event_name_count(bus.get(), &count), EBE_STATUS_OK);
+    EXPECT_EQ(count, 1u);
+}
+
+TEST(CApi, RejectsDuplicateSchema) {
+    BusHandle bus;
+    ASSERT_NE(bus.get(), nullptr);
+
+    ebe_schema_id schema = 0;
+    const auto    info   = schemaInfo<ebe::test::Ping>("Ping", 1, "PING");
+    ASSERT_EQ(ebe_register_schema(bus.get(), &info, &schema), EBE_STATUS_OK);
+
+    ebe_schema_id duplicate = 0;
+    EXPECT_EQ(ebe_register_schema(bus.get(), &info, &duplicate), EBE_STATUS_ALREADY_EXISTS);
+
+    uint64_t count = 0;
+    ASSERT_EQ(ebe_schema_count(bus.get(), &count), EBE_STATUS_OK);
+    EXPECT_EQ(count, 1u);
+}
+
+TEST(CApi, ReusesRegisteredSchemaForAnotherEvent) {
+    BusHandle bus;
+    ASSERT_NE(bus.get(), nullptr);
+
+    const auto info = schemaInfo<ebe::test::Ping>("Ping", 1, "PING");
+
+    ebe_event_id ping = 0;
+    ASSERT_EQ(ebe_register_event_with_schema(bus.get(), "Ping", &info, &ping), EBE_STATUS_OK);
+
+    ebe_event_id pong = 0;
+    ASSERT_EQ(ebe_register_event_with_schema(bus.get(), "Pong", &info, &pong), EBE_STATUS_OK);
+
+    uint64_t count = 0;
+    ASSERT_EQ(ebe_schema_count(bus.get(), &count), EBE_STATUS_OK);
+    EXPECT_EQ(count, 1u);
 }
 
 TEST(CApi, RegistersSubscribesAndPublishes) {
-    BusHandle bus;
-    ASSERT_NE(bus.get(), nullptr);
-
+    Fixture  fixture;
     PingSink sink;
 
-    ebe_event_id event = 0;
-    ASSERT_EQ(ebe_register_event(bus.get(), "ebe.test.Ping", 1, "PING", &event), EBE_STATUS_OK);
-    EXPECT_NE(event, 0u);
-
     ebe_subscriber_id subscriber = 0;
-    ASSERT_EQ(ebe_register_subscriber(bus.get(), &onPing, &sink, &subscriber), EBE_STATUS_OK);
+    ASSERT_EQ(ebe_register_subscriber(fixture.bus.get(), &onPing, &sink, &subscriber), EBE_STATUS_OK);
     EXPECT_NE(subscriber, 0u);
+    ASSERT_EQ(ebe_subscribe(fixture.bus.get(), fixture.event, subscriber), EBE_STATUS_OK);
 
-    ASSERT_EQ(ebe_subscribe(bus.get(), event, subscriber), EBE_STATUS_OK);
+    uint64_t count = 0;
+    ASSERT_EQ(ebe_subscriber_count(fixture.bus.get(), fixture.event, &count), EBE_STATUS_OK);
+    EXPECT_EQ(count, 1u);
 
     const auto          buffer = makePing(42);
-    ebe_dispatch_report report{};
-    ASSERT_EQ(ebe_publish(bus.get(), event, asBuffer(buffer), &report), EBE_STATUS_OK);
+    ebe_dispatch_report published{};
+    ASSERT_EQ(ebe_publish(fixture.bus.get(), fixture.event, asBuffer(buffer), &published), EBE_STATUS_OK);
+    EXPECT_EQ(published.queued, 1u);
+    EXPECT_EQ(published.completed, 0u);
+    EXPECT_TRUE(sink.values.empty());
 
-    EXPECT_EQ(report.completed, 1u);
-    EXPECT_EQ(report.rejected, 0u);
+    ebe_dispatch_report dispatched{};
+    ASSERT_EQ(ebe_execute_all(fixture.bus.get(), &dispatched), EBE_STATUS_OK);
+    EXPECT_EQ(dispatched.completed, 1u);
+    EXPECT_EQ(dispatched.rejected, 0u);
     ASSERT_EQ(sink.values.size(), 1u);
     EXPECT_EQ(sink.values.front(), 42);
-    EXPECT_EQ(sink.lastEvent, event);
+    EXPECT_EQ(sink.lastEvent, fixture.event);
 }
 
-TEST(CApi, ReportsUnknownIdentifiers) {
-    BusHandle bus;
-    ASSERT_NE(bus.get(), nullptr);
-
+TEST(CApi, EnqueueDefersDelivery) {
+    Fixture  fixture;
     PingSink sink;
 
-    ebe_event_id event = 0;
-    ASSERT_EQ(ebe_register_event(bus.get(), "ebe.test.Ping", 1, "PING", &event), EBE_STATUS_OK);
-
     ebe_subscriber_id subscriber = 0;
-    ASSERT_EQ(ebe_register_subscriber(bus.get(), &onPing, &sink, &subscriber), EBE_STATUS_OK);
+    ASSERT_EQ(ebe_register_subscriber(fixture.bus.get(), &onPing, &sink, &subscriber), EBE_STATUS_OK);
+    ASSERT_EQ(ebe_subscribe(fixture.bus.get(), fixture.event, subscriber), EBE_STATUS_OK);
 
-    EXPECT_EQ(ebe_subscribe(bus.get(), event + 100, subscriber), EBE_STATUS_UNKNOWN_EVENT);
-    EXPECT_EQ(ebe_subscribe(bus.get(), event, subscriber + 100), EBE_STATUS_UNKNOWN_SUBSCRIBER);
-    EXPECT_EQ(ebe_unsubscribe(bus.get(), event, subscriber), EBE_STATUS_NOT_SUBSCRIBED);
+    const auto          buffer = makePing(7);
+    ebe_dispatch_report published{};
+    ASSERT_EQ(ebe_publish(fixture.bus.get(), fixture.event, asBuffer(buffer), &published), EBE_STATUS_OK);
+    EXPECT_EQ(published.queued, 1u);
+    EXPECT_TRUE(sink.values.empty());
 
-    ebe_dispatch_report report{};
-    EXPECT_EQ(ebe_publish(bus.get(), event + 100, ebe_buffer{}, &report), EBE_STATUS_UNKNOWN_EVENT);
+    ebe_result result = EBE_RESULT_REJECTED;
+    ASSERT_EQ(ebe_execute_next(fixture.bus.get(), &result), EBE_STATUS_OK);
+    EXPECT_EQ(result, EBE_RESULT_COMPLETE);
+    ASSERT_EQ(sink.values.size(), 1u);
+    EXPECT_EQ(sink.values.front(), 7);
+
+    EXPECT_EQ(ebe_execute_next(fixture.bus.get(), &result), EBE_STATUS_EMPTY);
 }
 
-TEST(CApi, RejectsDuplicateSubscription) {
-    BusHandle bus;
-    ASSERT_NE(bus.get(), nullptr);
-
+TEST(CApi, ExecuteAllDrainsQueue) {
+    Fixture  fixture;
     PingSink sink;
 
-    ebe_event_id event = 0;
-    ASSERT_EQ(ebe_register_event(bus.get(), "ebe.test.Ping", 1, "PING", &event), EBE_STATUS_OK);
+    ebe_subscriber_id subscriber = 0;
+    ASSERT_EQ(ebe_register_subscriber(fixture.bus.get(), &onPing, &sink, &subscriber), EBE_STATUS_OK);
+    ASSERT_EQ(ebe_subscribe(fixture.bus.get(), fixture.event, subscriber), EBE_STATUS_OK);
+
+    const auto first  = makePing(1);
+    const auto second = makePing(2);
+
+    ebe_dispatch_report published{};
+    ASSERT_EQ(ebe_publish(fixture.bus.get(), fixture.event, asBuffer(first), &published), EBE_STATUS_OK);
+    ASSERT_EQ(ebe_publish(fixture.bus.get(), fixture.event, asBuffer(second), &published), EBE_STATUS_OK);
+
+    ebe_dispatch_report dispatched{};
+    ASSERT_EQ(ebe_execute_all(fixture.bus.get(), &dispatched), EBE_STATUS_OK);
+    EXPECT_EQ(dispatched.completed, 2u);
+    EXPECT_EQ(dispatched.rejected, 0u);
+    ASSERT_EQ(sink.values.size(), 2u);
+    EXPECT_EQ(sink.values[0], 1);
+    EXPECT_EQ(sink.values[1], 2);
+}
+
+TEST(CApi, ReportsPendingCount) {
+    Fixture  fixture;
+    PingSink sink;
 
     ebe_subscriber_id subscriber = 0;
-    ASSERT_EQ(ebe_register_subscriber(bus.get(), &onPing, &sink, &subscriber), EBE_STATUS_OK);
+    ASSERT_EQ(ebe_register_subscriber(fixture.bus.get(), &onPing, &sink, &subscriber), EBE_STATUS_OK);
+    ASSERT_EQ(ebe_subscribe(fixture.bus.get(), fixture.event, subscriber), EBE_STATUS_OK);
 
-    EXPECT_EQ(ebe_subscribe(bus.get(), event, subscriber), EBE_STATUS_OK);
-    EXPECT_EQ(ebe_subscribe(bus.get(), event, subscriber), EBE_STATUS_ALREADY_SUBSCRIBED);
+    const auto          buffer = makePing(5);
+    ebe_dispatch_report published{};
+    ASSERT_EQ(ebe_publish(fixture.bus.get(), fixture.event, asBuffer(buffer), &published), EBE_STATUS_OK);
+
+    uint64_t pending = 0;
+    ASSERT_EQ(ebe_pending_count(fixture.bus.get(), &pending), EBE_STATUS_OK);
+    EXPECT_EQ(pending, 1u);
+
+    ebe_dispatch_report dispatched{};
+    ASSERT_EQ(ebe_execute_all(fixture.bus.get(), &dispatched), EBE_STATUS_OK);
+
+    ASSERT_EQ(ebe_pending_count(fixture.bus.get(), &pending), EBE_STATUS_OK);
+    EXPECT_EQ(pending, 0u);
 }
 
 TEST(CApi, CountsRejectedPayloads) {
-    BusHandle bus;
-    ASSERT_NE(bus.get(), nullptr);
-
+    Fixture  fixture;
     PingSink sink;
 
-    ebe_event_id event = 0;
-    ASSERT_EQ(ebe_register_event(bus.get(), "ebe.test.Ping", 1, "PING", &event), EBE_STATUS_OK);
-
     ebe_subscriber_id subscriber = 0;
-    ASSERT_EQ(ebe_register_subscriber(bus.get(), &onPing, &sink, &subscriber), EBE_STATUS_OK);
-    ASSERT_EQ(ebe_subscribe(bus.get(), event, subscriber), EBE_STATUS_OK);
+    ASSERT_EQ(ebe_register_subscriber(fixture.bus.get(), &onPing, &sink, &subscriber), EBE_STATUS_OK);
+    ASSERT_EQ(ebe_subscribe(fixture.bus.get(), fixture.event, subscriber), EBE_STATUS_OK);
 
     const auto          buffer = makePong(1);
-    ebe_dispatch_report report{};
-    ASSERT_EQ(ebe_publish(bus.get(), event, asBuffer(buffer), &report), EBE_STATUS_OK);
+    ebe_dispatch_report published{};
+    ASSERT_EQ(ebe_publish(fixture.bus.get(), fixture.event, asBuffer(buffer), &published), EBE_STATUS_OK);
+    EXPECT_EQ(published.rejected, 1u);
+    EXPECT_EQ(published.queued, 0u);
 
-    EXPECT_EQ(report.rejected, 1u);
-    EXPECT_EQ(report.completed, 0u);
+    ebe_dispatch_report dispatched{};
+    ASSERT_EQ(ebe_execute_all(fixture.bus.get(), &dispatched), EBE_STATUS_OK);
+    EXPECT_EQ(dispatched.completed, 0u);
+    EXPECT_EQ(dispatched.rejected, 0u);
     EXPECT_TRUE(sink.values.empty());
 }
 
 TEST(CApi, UnsubscribeStopsDelivery) {
-    BusHandle bus;
-    ASSERT_NE(bus.get(), nullptr);
-
+    Fixture  fixture;
     PingSink sink;
 
-    ebe_event_id event = 0;
-    ASSERT_EQ(ebe_register_event(bus.get(), "ebe.test.Ping", 1, "PING", &event), EBE_STATUS_OK);
-
     ebe_subscriber_id subscriber = 0;
-    ASSERT_EQ(ebe_register_subscriber(bus.get(), &onPing, &sink, &subscriber), EBE_STATUS_OK);
-    ASSERT_EQ(ebe_subscribe(bus.get(), event, subscriber), EBE_STATUS_OK);
-    ASSERT_EQ(ebe_unsubscribe(bus.get(), event, subscriber), EBE_STATUS_OK);
+    ASSERT_EQ(ebe_register_subscriber(fixture.bus.get(), &onPing, &sink, &subscriber), EBE_STATUS_OK);
+    ASSERT_EQ(ebe_subscribe(fixture.bus.get(), fixture.event, subscriber), EBE_STATUS_OK);
+    ASSERT_EQ(ebe_unsubscribe(fixture.bus.get(), fixture.event, subscriber), EBE_STATUS_OK);
 
     const auto          buffer = makePing(3);
-    ebe_dispatch_report report{};
-    ASSERT_EQ(ebe_publish(bus.get(), event, asBuffer(buffer), &report), EBE_STATUS_OK);
+    ebe_dispatch_report published{};
+    ASSERT_EQ(ebe_publish(fixture.bus.get(), fixture.event, asBuffer(buffer), &published), EBE_STATUS_OK);
+    EXPECT_EQ(published.queued, 0u);
 
-    EXPECT_EQ(report.completed, 0u);
+    ebe_dispatch_report dispatched{};
+    ASSERT_EQ(ebe_execute_all(fixture.bus.get(), &dispatched), EBE_STATUS_OK);
+    EXPECT_EQ(dispatched.completed, 0u);
     EXPECT_TRUE(sink.values.empty());
 }
 
-}  // namespace
+TEST(CApi, RejectsDuplicateSubscription) {
+    Fixture  fixture;
+    PingSink sink;
+
+    ebe_subscriber_id subscriber = 0;
+    ASSERT_EQ(ebe_register_subscriber(fixture.bus.get(), &onPing, &sink, &subscriber), EBE_STATUS_OK);
+    EXPECT_EQ(ebe_subscribe(fixture.bus.get(), fixture.event, subscriber), EBE_STATUS_OK);
+    EXPECT_EQ(ebe_subscribe(fixture.bus.get(), fixture.event, subscriber), EBE_STATUS_ALREADY_SUBSCRIBED);
+}
+
+TEST(CApi, ReportsUnknownIdentifiers) {
+    Fixture  fixture;
+    PingSink sink;
+
+    ebe_subscriber_id subscriber = 0;
+    ASSERT_EQ(ebe_register_subscriber(fixture.bus.get(), &onPing, &sink, &subscriber), EBE_STATUS_OK);
+
+    EXPECT_EQ(ebe_subscribe(fixture.bus.get(), fixture.event + 100, subscriber), EBE_STATUS_UNKNOWN_EVENT);
+    EXPECT_EQ(ebe_subscribe(fixture.bus.get(), fixture.event, subscriber + 100), EBE_STATUS_UNKNOWN_SUBSCRIBER);
+    EXPECT_EQ(ebe_unsubscribe(fixture.bus.get(), fixture.event, subscriber), EBE_STATUS_NOT_SUBSCRIBED);
+
+    ebe_dispatch_report report{};
+    EXPECT_EQ(ebe_publish(fixture.bus.get(), fixture.event + 100, ebe_buffer{}, &report), EBE_STATUS_UNKNOWN_EVENT);
+
+    ebe_event_id found = 0;
+    EXPECT_EQ(ebe_find_event(fixture.bus.get(), "Missing", &found), EBE_STATUS_UNKNOWN_EVENT);
+}
+
+TEST(CApi, UnregistersEventAndSubscriber) {
+    Fixture  fixture;
+    PingSink sink;
+
+    ebe_subscriber_id subscriber = 0;
+    ASSERT_EQ(ebe_register_subscriber(fixture.bus.get(), &onPing, &sink, &subscriber), EBE_STATUS_OK);
+    ASSERT_EQ(ebe_subscribe(fixture.bus.get(), fixture.event, subscriber), EBE_STATUS_OK);
+
+    EXPECT_EQ(ebe_unregister_event(fixture.bus.get(), fixture.event), EBE_STATUS_OK);
+    EXPECT_EQ(ebe_unregister_event(fixture.bus.get(), fixture.event), EBE_STATUS_UNKNOWN_EVENT);
+
+    uint32_t present = 1;
+    ASSERT_EQ(ebe_has_event(fixture.bus.get(), fixture.event, &present), EBE_STATUS_OK);
+    EXPECT_EQ(present, 0u);
+
+    EXPECT_EQ(ebe_unregister_subscriber(fixture.bus.get(), subscriber), EBE_STATUS_OK);
+    EXPECT_EQ(ebe_unregister_subscriber(fixture.bus.get(), subscriber), EBE_STATUS_UNKNOWN_SUBSCRIBER);
+}
+
+TEST(CApi, RejectsInvalidBinarySchema) {
+    BusHandle bus;
+    ASSERT_NE(bus.get(), nullptr);
+
+    ebe_schema_info info{};
+    info.name            = "Ping";
+    info.version         = 1;
+    info.file_identifier = "PING";
+    const std::uint8_t garbage[8] = {};
+    info.bfbs                     = garbage;
+    info.bfbs_size                = sizeof(garbage);
+
+    ebe_schema_id schema = 0;
+    EXPECT_EQ(ebe_register_schema(bus.get(), &info, &schema), EBE_STATUS_INVALID_ARGUMENT);
+
+    uint64_t count = 0;
+    ASSERT_EQ(ebe_schema_count(bus.get(), &count), EBE_STATUS_OK);
+    EXPECT_EQ(count, 0u);
+}
+
+TEST(CApi, RejectsConflictingBinarySchemaForReusedSchema) {
+    BusHandle bus;
+    ASSERT_NE(bus.get(), nullptr);
+
+    // Same (name, version, file identifier) but a different layout: the second registration must not silently
+    // reuse the first schema.
+    const auto pingInfo = schemaInfo<ebe::test::Ping>("Ping", 1, "PING");
+    const auto pongInfo = schemaInfo<ebe::test::Pong>("Ping", 1, "PING");
+
+    ebe_event_id ping = 0;
+    ASSERT_EQ(ebe_register_event_with_schema(bus.get(), "Ping", &pingInfo, &ping), EBE_STATUS_OK);
+
+    ebe_event_id pong = 0;
+    EXPECT_EQ(ebe_register_event_with_schema(bus.get(), "Pong", &pongInfo, &pong), EBE_STATUS_ALREADY_EXISTS);
+}
+
+TEST(CApi, RejectsPayloadThatFailsSchemaVerification) {
+    Fixture  fixture;
+    PingSink sink;
+
+    ebe_subscriber_id subscriber = 0;
+    ASSERT_EQ(ebe_register_subscriber(fixture.bus.get(), &onPing, &sink, &subscriber), EBE_STATUS_OK);
+    ASSERT_EQ(ebe_subscribe(fixture.bus.get(), fixture.event, subscriber), EBE_STATUS_OK);
+
+    // Correct file identifier, root offset far beyond the buffer: the identifier check passes, the
+    // binary-schema verification fails.
+    std::vector<std::uint8_t> corrupt(8, 0);
+    corrupt[0] = 0xFF;
+    corrupt[1] = 0xFF;
+    corrupt[2] = 0xFF;
+    corrupt[3] = 0x7F;
+    std::memcpy(corrupt.data() + 4, "PING", 4);
+
+    ebe_dispatch_report published{};
+    ASSERT_EQ(ebe_publish(fixture.bus.get(),
+                          fixture.event,
+                          ebe_buffer{corrupt.data(), static_cast<std::uint64_t>(corrupt.size())},
+                          &published),
+              EBE_STATUS_OK);
+    EXPECT_EQ(published.queued, 0u);
+    EXPECT_EQ(published.rejected, 1u);
+
+    ebe_dispatch_report dispatched{};
+    ASSERT_EQ(ebe_execute_all(fixture.bus.get(), &dispatched), EBE_STATUS_OK);
+    EXPECT_EQ(dispatched.completed, 0u);
+    EXPECT_EQ(dispatched.rejected, 0u);
+    EXPECT_TRUE(sink.values.empty());
+}
+
+
+TEST(CApi, CreatesAndPublishesMessage) {
+    Fixture  fixture;
+    PingSink sink;
+
+    ebe_subscriber_id subscriber = 0;
+    ASSERT_EQ(ebe_register_subscriber(fixture.bus.get(), &onPing, &sink, &subscriber), EBE_STATUS_OK);
+    ASSERT_EQ(ebe_subscribe(fixture.bus.get(), fixture.event, subscriber), EBE_STATUS_OK);
+
+    const auto buffer = makePing(42);
+
+    ebe_message* message = nullptr;
+    ASSERT_EQ(ebe_message_create(fixture.bus.get(), buffer.data(), buffer.size(), &message), EBE_STATUS_OK);
+    ASSERT_NE(message, nullptr);
+    EXPECT_EQ(ebe_message_size(message), buffer.size());
+    ASSERT_NE(ebe_message_data(message), nullptr);
+
+    ebe_dispatch_report published{};
+    ASSERT_EQ(ebe_publish_message(fixture.bus.get(), fixture.event, message, &published), EBE_STATUS_OK);
+    EXPECT_EQ(published.queued, 1u);
+
+    // The queue entry owns a reference, so the publisher may drop its own before dispatch.
+    ASSERT_EQ(ebe_message_release(message), EBE_STATUS_OK);
+
+    ebe_dispatch_report dispatched{};
+    ASSERT_EQ(ebe_execute_all(fixture.bus.get(), &dispatched), EBE_STATUS_OK);
+    EXPECT_EQ(dispatched.completed, 1u);
+    ASSERT_EQ(sink.values.size(), 1u);
+    EXPECT_EQ(sink.values.front(), 42);
+}
+
+TEST(CApi, RetainsAndReleasesMessage) {
+    BusHandle bus;
+
+    const std::uint8_t bytes[4] = {1, 2, 3, 4};
+
+    ebe_message* message = nullptr;
+    ASSERT_EQ(ebe_message_create(bus.get(), bytes, sizeof(bytes), &message), EBE_STATUS_OK);
+    ASSERT_EQ(ebe_message_retain(message), EBE_STATUS_OK);
+
+    // The first release drops the extra reference; the bytes must still be readable.
+    ASSERT_EQ(ebe_message_release(message), EBE_STATUS_OK);
+    EXPECT_EQ(ebe_message_size(message), sizeof(bytes));
+    ASSERT_NE(ebe_message_data(message), nullptr);
+    EXPECT_EQ(ebe_message_data(message)[3], 4);
+
+    ASSERT_EQ(ebe_message_release(message), EBE_STATUS_OK);
+}
+
+TEST(CApi, RejectsInvalidMessageArguments) {
+    BusHandle bus;
+
+    ebe_message* message = nullptr;
+    EXPECT_EQ(ebe_message_create(nullptr, nullptr, 4, &message), EBE_STATUS_INVALID_ARGUMENT);
+    EXPECT_EQ(ebe_message_create(bus.get(), nullptr, 4, &message), EBE_STATUS_INVALID_ARGUMENT);
+    EXPECT_EQ(ebe_message_create(bus.get(), nullptr, 0, nullptr), EBE_STATUS_INVALID_ARGUMENT);
+    EXPECT_EQ(ebe_message_retain(nullptr), EBE_STATUS_INVALID_ARGUMENT);
+    EXPECT_EQ(ebe_message_release(nullptr), EBE_STATUS_INVALID_ARGUMENT);
+    EXPECT_EQ(ebe_message_data(nullptr), nullptr);
+    EXPECT_EQ(ebe_message_size(nullptr), 0u);
+
+    ebe_dispatch_report report{};
+    EXPECT_EQ(ebe_publish_message(nullptr, 1, nullptr, &report), EBE_STATUS_INVALID_ARGUMENT);
+}
+
+TEST(CApi, RejectsMessageThatFailsSchemaVerification) {
+    Fixture  fixture;
+    PingSink sink;
+
+    ebe_subscriber_id subscriber = 0;
+    ASSERT_EQ(ebe_register_subscriber(fixture.bus.get(), &onPing, &sink, &subscriber), EBE_STATUS_OK);
+    ASSERT_EQ(ebe_subscribe(fixture.bus.get(), fixture.event, subscriber), EBE_STATUS_OK);
+
+    std::vector<std::uint8_t> corrupt(8, 0);
+    corrupt[0] = 0xFF;
+    corrupt[1] = 0xFF;
+    corrupt[2] = 0xFF;
+    corrupt[3] = 0x7F;
+    std::memcpy(corrupt.data() + 4, "PING", 4);
+
+    ebe_message* message = nullptr;
+    ASSERT_EQ(ebe_message_create(fixture.bus.get(), corrupt.data(), corrupt.size(), &message), EBE_STATUS_OK);
+
+    ebe_dispatch_report published{};
+    ASSERT_EQ(ebe_publish_message(fixture.bus.get(), fixture.event, message, &published), EBE_STATUS_OK);
+    EXPECT_EQ(published.queued, 0u);
+    EXPECT_EQ(published.rejected, 1u);
+
+    ASSERT_EQ(ebe_message_release(message), EBE_STATUS_OK);
+}
+
+
+TEST(CApi, ReusesReleasedBuffers) {
+    BusHandle bus;
+
+    const std::vector<std::uint8_t> payload(128, 0x42u);
+
+    ebe_message* first = nullptr;
+    ASSERT_EQ(ebe_message_create(bus.get(), payload.data(), payload.size(), &first), EBE_STATUS_OK);
+    const auto* firstData = ebe_message_data(first);
+    ASSERT_NE(firstData, nullptr);
+    ASSERT_EQ(ebe_message_release(first), EBE_STATUS_OK);
+
+    // The pool is LIFO and this test is single-threaded, so the next message must reuse the released buffer.
+    ebe_message* second = nullptr;
+    ASSERT_EQ(ebe_message_create(bus.get(), payload.data(), payload.size(), &second), EBE_STATUS_OK);
+    EXPECT_EQ(ebe_message_data(second), firstData);
+    EXPECT_EQ(ebe_message_size(second), payload.size());
+    ASSERT_EQ(ebe_message_release(second), EBE_STATUS_OK);
+}
+
+TEST(CApi, MessageOutlivesBus) {
+    ebe_message* message = nullptr;
+    {
+        BusHandle bus;
+
+        const std::uint8_t bytes[4] = {9, 8, 7, 6};
+        ASSERT_EQ(ebe_message_create(bus.get(), bytes, sizeof(bytes), &message), EBE_STATUS_OK);
+    }
+
+    // The bus is gone; the message keeps the buffer pool alive and its bytes are still readable.
+    ASSERT_NE(ebe_message_data(message), nullptr);
+    EXPECT_EQ(ebe_message_data(message)[0], 9);
+    EXPECT_EQ(ebe_message_size(message), 4u);
+    ASSERT_EQ(ebe_message_release(message), EBE_STATUS_OK);
+}
+

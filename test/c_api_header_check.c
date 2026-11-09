@@ -19,8 +19,13 @@ int ebe_c_api_header_check(void) {
         return 1;
     }
 
+    ebe_schema_info info = {0};
+    info.name            = "Ping";
+    info.version         = 1;
+    info.file_identifier = "PING";
+
     ebe_event_id event = 0;
-    if (ebe_register_event(bus, "ebe.test.Ping", 1, "PING", &event) != EBE_STATUS_OK) {
+    if (ebe_register_event_with_schema(bus, "Ping", &info, &event) != EBE_STATUS_OK) {
         ebe_bus_destroy(bus);
         return 1;
     }
@@ -35,6 +40,13 @@ int ebe_c_api_header_check(void) {
         ebe_bus_destroy(bus);
         return 1;
     }
+
+    ebe_message* message = NULL;
+    if (ebe_message_create(bus, NULL, 0, &message) != EBE_STATUS_OK) {
+        ebe_bus_destroy(bus);
+        return 1;
+    }
+    ebe_message_release(message);
 
     ebe_bus_destroy(bus);
     return 0;

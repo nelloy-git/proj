@@ -1,0 +1,8 @@
+namespace ebe.demo;
+
+table Done {
+    value:int;
+}
+
+root_type Done;
+file_identifier "DONE";

@@ -1,8 +1,7 @@
 #pragma once
 
-#include "TransparentStringHash.hpp"
-
 #include "../Id.hpp"
+#include "TransparentStringHash.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -29,29 +28,22 @@ public:
 
     /// Registers a schema identified by the pair (name, version).
     ///
-    /// Idempotent for the same `fileIdentifier`: registering the same schema twice returns the same
-    /// identifier. A different `fileIdentifier` for an already registered (name, version) is a
-    /// conflict and is rejected.
+    /// Not idempotent: an already registered (name, version) pair is rejected, even when
+    /// `fileIdentifier` matches the registered one. Callers that only need the existing handle must
+    /// use findSchema().
     ///
-    /// @return std::nullopt if `name` is empty, the (name, version) pair is already registered with a
-    ///         different file identifier, or the identifier space is exhausted.
-    [[nodiscard]] std::optional<SchemaId> registerSchema(std::string_view name,
-                                                         std::uint32_t    version,
-                                                         std::string_view fileIdentifier) {
+    /// @return std::nullopt if `name` is empty, the (name, version) pair is already registered, or
+    ///         the identifier space is exhausted.
+    [[nodiscard]] std::optional<SchemaId> add(std::string_view name,
+                                              std::uint32_t    version,
+                                              std::string_view fileIdentifier) {
         if (name.empty()) {
             return std::nullopt;
         }
 
         auto nameIt = name2version2id.find(name);
-        if (nameIt != name2version2id.end()) {
-            const auto versionIt = nameIt->second.find(version);
-            if (versionIt != nameIt->second.end()) {
-                const auto& existing = id2entry.at(versionIt->second.value).descriptor;
-                if (existing.fileIdentifier != fileIdentifier) {
-                    return std::nullopt;
-                }
-                return versionIt->second;
-            }
+        if (nameIt != name2version2id.end() and nameIt->second.contains(version)) {
+            return std::nullopt;
         }
 
         if (nextId == std::numeric_limits<std::uint64_t>::max()) {
@@ -65,32 +57,28 @@ public:
         }
         nameIt->second.emplace(version, id);
 
-        id2entry.emplace(id.value,
-                         SchemaEntry{
-                             .descriptor =
-                                 SchemaDescriptor{
-                                     .name           = std::string{name},
-                                     .version        = version,
-                                     .fileIdentifier = std::string{fileIdentifier},
-                                 },
-                             .refCount = 0,
+        id2entry.emplace(id,
+                         SchemaDescriptor{
+                             .name           = std::string{name},
+                             .version        = version,
+                             .fileIdentifier = std::string{fileIdentifier},
                          });
         return id;
     }
 
     /// Removes a schema.
     ///
-    /// @return false if the schema is unknown or still referenced (see acquire()).
-    [[nodiscard]] bool unregisterSchema(SchemaId schema) {
-        const auto entryIt = id2entry.find(schema.value);
+    /// The registry does not track which events reference a schema, so it cannot refuse to remove one
+    /// that is still in use. Callers that need that invariant (Registry does) must check it themselves.
+    ///
+    /// @return false if the schema is unknown.
+    [[nodiscard]] bool remove(SchemaId schema) {
+        const auto entryIt = id2entry.find(schema);
         if (entryIt == id2entry.end()) {
             return false;
         }
-        if (entryIt->second.refCount != 0) {
-            return false;
-        }
 
-        const auto& descriptor = entryIt->second.descriptor;
+        const auto& descriptor = entryIt->second;
         const auto  nameIt     = name2version2id.find(descriptor.name);
         if (nameIt != name2version2id.end()) {
             nameIt->second.erase(descriptor.version);
@@ -104,7 +92,7 @@ public:
     }
 
     /// @return the handle of the schema registered under (name, version), or std::nullopt.
-    [[nodiscard]] std::optional<SchemaId> findSchema(std::string_view name, std::uint32_t version) const {
+    [[nodiscard]] std::optional<SchemaId> find(std::string_view name, std::uint32_t version) const {
         const auto nameIt = name2version2id.find(name);
         if (nameIt == name2version2id.end()) {
             return std::nullopt;
@@ -118,48 +106,16 @@ public:
     }
 
     /// @return a copy of the schema descriptor, or std::nullopt if the schema is unknown.
-    [[nodiscard]] std::optional<SchemaDescriptor> describeSchema(SchemaId schema) const {
-        const auto it = id2entry.find(schema.value);
+    [[nodiscard]] std::optional<SchemaDescriptor> describe(SchemaId schema) const {
+        const auto it = id2entry.find(schema);
         if (it == id2entry.end()) {
             return std::nullopt;
         }
-        return it->second.descriptor;
+        return it->second;
     }
 
     [[nodiscard]] bool contains(SchemaId schema) const {
-        return id2entry.contains(schema.value);
-    }
-
-    /// Increments the reference count of `schema`.
-    ///
-    /// @return false if the schema is unknown.
-    [[nodiscard]] bool acquire(SchemaId schema) {
-        const auto it = id2entry.find(schema.value);
-        if (it == id2entry.end()) {
-            return false;
-        }
-        ++it->second.refCount;
-        return true;
-    }
-
-    /// Decrements the reference count of `schema`.
-    ///
-    /// @return false if the schema is unknown or its reference count is already zero.
-    [[nodiscard]] bool release(SchemaId schema) {
-        const auto it = id2entry.find(schema.value);
-        if (it == id2entry.end() or it->second.refCount == 0) {
-            return false;
-        }
-        --it->second.refCount;
-        return true;
-    }
-
-    [[nodiscard]] std::size_t refCount(SchemaId schema) const {
-        const auto it = id2entry.find(schema.value);
-        if (it == id2entry.end()) {
-            return 0;
-        }
-        return it->second.refCount;
+        return id2entry.contains(schema);
     }
 
     [[nodiscard]] std::size_t size() const {
@@ -169,16 +125,10 @@ public:
 private:
     using SchemaVersionMap = std::unordered_map<std::uint32_t, SchemaId>;
 
-    struct SchemaEntry {
-        SchemaDescriptor descriptor;
-        std::size_t      refCount{0};
-    };
-
     std::uint64_t nextId{1u};
 
-    std::unordered_map<std::string, SchemaVersionMap, detail::TransparentStringHash, std::equal_to<>>
-        name2version2id;
-    std::unordered_map<std::uint64_t, SchemaEntry> id2entry;
+    std::unordered_map<std::string, SchemaVersionMap, detail::TransparentStringHash, std::equal_to<>> name2version2id;
+    std::unordered_map<SchemaId, SchemaDescriptor>                                                    id2entry;
 };
 
 }  // namespace ebe::impl
