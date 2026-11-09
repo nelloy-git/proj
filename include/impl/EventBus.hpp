@@ -1,6 +1,7 @@
 #pragma once
 
 #include "../detail/MpmcQueue.hpp"
+#include "BinarySchemaVerify.hpp"
 #include "Payload.hpp"
 #include "Registry.hpp"
 #include "SubscriberRegistry.hpp"
@@ -101,6 +102,28 @@ public:
         return registry_.registerSchema(name, version, fileIdentifier);
     }
 
+    /// Registers a schema together with its binary schema (BFBS).
+    ///
+    /// Every payload published to an event bound to this schema is verified against `bfbs` before it is queued,
+    /// so a payload produced by a different layout is rejected before any subscriber sees it.
+    ///
+    /// @return std::nullopt if `name` is empty, the (name, version) pair is already registered, or `bfbs` is
+    ///         present but is not a valid binary schema.
+    [[nodiscard]] std::optional<SchemaId> registerSchema(std::string_view    name,
+                                                         std::uint32_t       version,
+                                                         std::string_view    fileIdentifier,
+                                                         const std::uint8_t* bfbs,
+                                                         std::size_t         bfbsSize) {
+        std::shared_ptr<const BinarySchema> binarySchema;
+        if (bfbs != nullptr and bfbsSize != 0) {
+            binarySchema = parseBinarySchema(bfbs, bfbsSize);
+            if (binarySchema == nullptr) {
+                return std::nullopt;
+            }
+        }
+        return registry_.registerSchema(name, version, fileIdentifier, std::move(binarySchema));
+    }
+
     [[nodiscard]] bool unregisterSchema(SchemaId schema) {
         return registry_.unregisterSchema(schema);
     }
@@ -111,6 +134,12 @@ public:
 
     [[nodiscard]] std::optional<SchemaDescriptor> describeSchema(SchemaId schema) const {
         return registry_.describeSchema(schema);
+    }
+
+    /// @return the binary schema registered for `schema`, or nullptr when the schema is unknown or was
+    ///         registered without one.
+    [[nodiscard]] const BinarySchema* binarySchemaOf(SchemaId schema) const {
+        return registry_.binarySchemaOf(schema);
     }
 
     [[nodiscard]] std::size_t schemaCount() const {
@@ -132,6 +161,27 @@ public:
                                                        std::uint32_t    version,
                                                        std::string_view fileIdentifier) {
         return registry_.registerEvent(name, schemaName, version, fileIdentifier);
+    }
+
+    /// Registers an event together with the schema identified by (schemaName, version) and its binary schema.
+    ///
+    /// @return std::nullopt if either name is empty, an event is already registered under `name`, the
+    ///         (schemaName, version) pair is already registered with a different file identifier or binary
+    ///         schema, or `bfbs` is present but is not a valid binary schema.
+    [[nodiscard]] std::optional<EventId> registerEvent(std::string_view    name,
+                                                       std::string_view    schemaName,
+                                                       std::uint32_t       version,
+                                                       std::string_view    fileIdentifier,
+                                                       const std::uint8_t* bfbs,
+                                                       std::size_t         bfbsSize) {
+        std::shared_ptr<const BinarySchema> binarySchema;
+        if (bfbs != nullptr and bfbsSize != 0) {
+            binarySchema = parseBinarySchema(bfbs, bfbsSize);
+            if (binarySchema == nullptr) {
+                return std::nullopt;
+            }
+        }
+        return registry_.registerEvent(name, schemaName, version, fileIdentifier, std::move(binarySchema));
     }
 
     /// Removes the event and every subscription that references it.
@@ -200,7 +250,8 @@ public:
             return report;
         }
 
-        if ((payload.data == nullptr and payload.size != 0) or (route->schema.has_value() and payload.empty())) {
+        if ((payload.data == nullptr and payload.size != 0) or (route->schema.has_value() and payload.empty())
+            or not payloadMatchesRoute(*route, payload.data, payload.size)) {
             report.rejected = route->subscribers.size();
             return report;
         }
@@ -255,8 +306,11 @@ public:
             return report;
         }
 
+        const auto* data = payload ? payload->data() : nullptr;
+        const auto  size = payload ? payload->size() : 0;
         if ((payload and payload->size() > std::numeric_limits<std::uint32_t>::max())
-            or (route->schema.has_value() and (not payload or payload->empty()))) {
+            or (route->schema.has_value() and (not payload or payload->empty()))
+            or not payloadMatchesRoute(*route, data, size)) {
             report.rejected = route->subscribers.size();
             return report;
         }
@@ -337,6 +391,26 @@ public:
     }
 
 private:
+    /// @return true when `data`/`size` may be dispatched to the subscribers of `route`.
+    ///
+    /// The file identifier and the binary schema are checked once per publish, not once per subscriber. Both
+    /// checks are skipped when the schema does not carry them.
+    [[nodiscard]] static bool payloadMatchesRoute(const RoutingSnapshot::Route& route,
+                                                  const std::uint8_t*           data,
+                                                  std::size_t                   size) {
+        // A FlatBuffers file identifier is always four characters. Anything else is not a usable identifier, so
+        // the check is skipped rather than rejecting every payload.
+        constexpr std::size_t FILE_IDENTIFIER_LENGTH = 4;
+        if (route.fileIdentifier.size() == FILE_IDENTIFIER_LENGTH
+            and not hasFileIdentifier(data, size, route.fileIdentifier)) {
+            return false;
+        }
+        if (route.binarySchema != nullptr and not verifyPayload(*route.binarySchema, data, size)) {
+            return false;
+        }
+        return true;
+    }
+
     /// Payloads up to this size live in the queue slot itself. 64 bytes covers the small control messages that
     /// dominate an event bus while keeping the slot (and therefore the whole 4096-entry queue) cache-friendly.
     static constexpr std::size_t INLINE_PAYLOAD_CAPACITY = 64;

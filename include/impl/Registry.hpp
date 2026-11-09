@@ -1,6 +1,7 @@
 #pragma once
 
 #include "../Id.hpp"
+#include "BinarySchema.hpp"
 #include "EventNameRegistry.hpp"
 #include "EventRegistry.hpp"
 #include "RoutingSnapshot.hpp"
@@ -103,6 +104,32 @@ public:
         return schemas_.add(name, version, fileIdentifier);
     }
 
+    /// Registers a schema together with its binary schema (BFBS).
+    ///
+    /// The binary schema is parsed by the caller (EventBus), so this header stays free of the flatbuffers
+    /// headers. The bytes stay alive for the lifetime of the registry, so a routing snapshot that still
+    /// references them after unregisterSchema() never dangles.
+    ///
+    /// @return std::nullopt if `name` is empty, the (name, version) pair is already registered, or the
+    ///         identifier space is exhausted.
+    [[nodiscard]] std::optional<SchemaId> registerSchema(std::string_view                    name,
+                                                         std::uint32_t                       version,
+                                                         std::string_view                    fileIdentifier,
+                                                         std::shared_ptr<const BinarySchema> binarySchema) {
+        std::unique_lock lock{mutex};
+
+        const auto id = schemas_.add(name, version, fileIdentifier);
+        if (not id.has_value()) {
+            return std::nullopt;
+        }
+
+        if (binarySchema != nullptr) {
+            binarySchemas_.push_back(std::move(binarySchema));
+            schema2binary_.emplace(id->value, binarySchemas_.back().get());
+        }
+        return id;
+    }
+
     /// Removes a schema.
     ///
     /// @return false if the schema is unknown or an event still references it. Unregister the events
@@ -113,7 +140,13 @@ public:
         if (events_.usesSchema(schema)) {
             return false;
         }
-        return schemas_.remove(schema);
+        if (not schemas_.remove(schema)) {
+            return false;
+        }
+
+        // The bytes stay in binarySchemas_: an older routing snapshot may still point at them.
+        schema2binary_.erase(schema.value);
+        return true;
     }
 
     /// @return the handle of the schema registered under (name, version), or std::nullopt.
@@ -126,6 +159,14 @@ public:
     [[nodiscard]] std::optional<SchemaDescriptor> describeSchema(SchemaId schema) const {
         std::shared_lock lock{mutex};
         return schemas_.describe(schema);
+    }
+
+    /// @return the binary schema registered for `schema`, or nullptr when the schema is unknown or was
+    ///         registered without one.
+    [[nodiscard]] const BinarySchema* binarySchemaOf(SchemaId schema) const {
+        std::shared_lock lock{mutex};
+        const auto it = schema2binary_.find(schema.value);
+        return it == schema2binary_.end() ? nullptr : it->second;
     }
 
     [[nodiscard]] std::size_t schemaCount() const {
@@ -188,6 +229,61 @@ public:
             schema = schemas_.add(schemaName, version, fileIdentifier);
             if (not schema.has_value()) {
                 return std::nullopt;
+            }
+        }
+
+        return registerEventLocked(name, schema);
+    }
+
+    /// Registers an event together with the schema identified by (schemaName, version) and its binary schema.
+    ///
+    /// Same contract as the overload above, plus: when the (schemaName, version) pair is already registered, the
+    /// binary schema must match the registered one. A schema that was registered without a binary schema is
+    /// upgraded in place, so a later registration may attach one.
+    ///
+    /// @return std::nullopt if either name is empty, an event is already registered under `name`, the
+    ///         (schemaName, version) pair is already registered with a different file identifier or binary
+    ///         schema, or the identifier space is exhausted.
+    [[nodiscard]] std::optional<EventId> registerEvent(std::string_view                    name,
+                                                       std::string_view                    schemaName,
+                                                       std::uint32_t                       version,
+                                                       std::string_view                    fileIdentifier,
+                                                       std::shared_ptr<const BinarySchema> binarySchema) {
+        std::unique_lock lock{mutex};
+
+        if (name.empty() or schemaName.empty()) {
+            return std::nullopt;
+        }
+
+        const auto nameId = eventNames_.find(name);
+        if (nameId.has_value() and events_.find(*nameId).has_value()) {
+            return std::nullopt;
+        }
+
+        auto schema = schemas_.find(schemaName, version);
+        if (schema.has_value()) {
+            const auto existing = schemas_.describe(*schema);
+            if (not existing.has_value() or existing->fileIdentifier != fileIdentifier) {
+                return std::nullopt;
+            }
+            if (binarySchema != nullptr) {
+                const auto binaryIt = schema2binary_.find(schema->value);
+                if (binaryIt == schema2binary_.end()) {
+                    // Upgrade a schema that was registered without a binary schema.
+                    binarySchemas_.push_back(std::move(binarySchema));
+                    schema2binary_.emplace(schema->value, binarySchemas_.back().get());
+                } else if (binaryIt->second->bytes != binarySchema->bytes) {
+                    return std::nullopt;
+                }
+            }
+        } else {
+            schema = schemas_.add(schemaName, version, fileIdentifier);
+            if (not schema.has_value()) {
+                return std::nullopt;
+            }
+            if (binarySchema != nullptr) {
+                binarySchemas_.push_back(std::move(binarySchema));
+                schema2binary_.emplace(schema->value, binarySchemas_.back().get());
             }
         }
 
@@ -360,6 +456,16 @@ private:
         events_.forEach([&](const EventDescriptor& event) {
             RoutingSnapshot::Route route;
             route.schema = event.schemaId;
+            if (event.schemaId.has_value()) {
+                const auto binaryIt = schema2binary_.find(event.schemaId->value);
+                if (binaryIt != schema2binary_.end()) {
+                    route.binarySchema = binaryIt->second;
+                }
+                const auto descriptor = schemas_.describe(*event.schemaId);
+                if (descriptor.has_value()) {
+                    route.fileIdentifier = descriptor->fileIdentifier;
+                }
+            }
             for (const auto subscriber : routes_.subscribersOfView(event.id)) {
                 auto state = subscribers_.describe(subscriber);
                 if (state != nullptr) {
@@ -381,6 +487,13 @@ private:
     EventRegistry      events_;
     SubscriberRegistry subscribers_;
     SubscriberRoutes   routes_;
+
+    /// Binary schemas, append-only: a routing snapshot may still reference one after its schema was
+    /// unregistered, so the bytes are kept until the registry is destroyed. The pointed-to BinarySchema objects
+    /// are heap-allocated, so the raw pointers in `schema2binary_` and in the snapshots stay valid when the
+    /// vector grows.
+    std::vector<std::shared_ptr<const BinarySchema>>       binarySchemas_;
+    std::unordered_map<std::uint64_t, const BinarySchema*> schema2binary_;
 
     /// Immutable routing snapshots. Every rebuild appends a new one and publishes it with a single atomic
     /// store; old snapshots are kept until the registry is destroyed so that lock-free readers never observe a

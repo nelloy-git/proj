@@ -43,15 +43,22 @@ target_include_directories(ebe_test_schemas
 add_dependencies(ebe_test_schemas FbTestSchemas)
 
 # Tests that go through the compiled library and the FlatBuffers payload path.
-foreach(test IN ITEMS EventBusTest CApiTest)
-    if(TARGET ${test})
-        target_link_libraries(${test}
-            PRIVATE
-                ebe
-                ebe_test_schemas
-        )
-    endif()
-endforeach()
+# EventBusTest exercises the header-only core, so it links ebe_headers (not ebe): the core must not require
+# linking anything. CApiTest goes through the compiled C ABI.
+if(TARGET EventBusTest)
+    target_link_libraries(EventBusTest
+        PRIVATE
+            ebe_test_schemas
+    )
+endif()
+
+if(TARGET CApiTest)
+    target_link_libraries(CApiTest
+        PRIVATE
+            ebe
+            ebe_test_schemas
+    )
+endif()
 
 # The public C header must stay valid C: compile it as C11, not as C++.
 add_library(ebe_c_api_header_check OBJECT "${CMAKE_CURRENT_SOURCE_DIR}/c_api_header_check.c")

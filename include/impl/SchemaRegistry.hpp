@@ -30,7 +30,7 @@ public:
     ///
     /// Not idempotent: an already registered (name, version) pair is rejected, even when
     /// `fileIdentifier` matches the registered one. Callers that only need the existing handle must
-    /// use findSchema().
+    /// use find().
     ///
     /// @return std::nullopt if `name` is empty, the (name, version) pair is already registered, or
     ///         the identifier space is exhausted.
@@ -41,8 +41,8 @@ public:
             return std::nullopt;
         }
 
-        auto nameIt = name2version2id.find(name);
-        if (nameIt != name2version2id.end() and nameIt->second.contains(version)) {
+        const auto nameIt = name2id.find(name);
+        if (nameIt != name2id.end() and nameIt->second.contains(version)) {
             return std::nullopt;
         }
 
@@ -52,17 +52,15 @@ public:
 
         const auto id = SchemaId{nextId++};
 
-        if (nameIt == name2version2id.end()) {
-            nameIt = name2version2id.emplace(std::string{name}, SchemaVersionMap{}).first;
-        }
-        nameIt->second.emplace(version, id);
+        auto nameEntry = name2id.try_emplace(std::string{name});
+        nameEntry.first->second.emplace(version, id);
 
-        id2entry.emplace(id,
-                         SchemaDescriptor{
-                             .name           = std::string{name},
-                             .version        = version,
-                             .fileIdentifier = std::string{fileIdentifier},
-                         });
+        id2name.emplace(id,
+                        SchemaDescriptor{
+                            .name           = std::string{name},
+                            .version        = version,
+                            .fileIdentifier = std::string{fileIdentifier},
+                        });
         return id;
     }
 
@@ -73,28 +71,28 @@ public:
     ///
     /// @return false if the schema is unknown.
     [[nodiscard]] bool remove(SchemaId schema) {
-        const auto entryIt = id2entry.find(schema);
-        if (entryIt == id2entry.end()) {
+        const auto entryIt = id2name.find(schema);
+        if (entryIt == id2name.end()) {
             return false;
         }
 
         const auto& descriptor = entryIt->second;
-        const auto  nameIt     = name2version2id.find(descriptor.name);
-        if (nameIt != name2version2id.end()) {
+        const auto  nameIt     = name2id.find(descriptor.name);
+        if (nameIt != name2id.end()) {
             nameIt->second.erase(descriptor.version);
             if (nameIt->second.empty()) {
-                name2version2id.erase(nameIt);
+                name2id.erase(nameIt);
             }
         }
 
-        id2entry.erase(entryIt);
+        id2name.erase(entryIt);
         return true;
     }
 
     /// @return the handle of the schema registered under (name, version), or std::nullopt.
     [[nodiscard]] std::optional<SchemaId> find(std::string_view name, std::uint32_t version) const {
-        const auto nameIt = name2version2id.find(name);
-        if (nameIt == name2version2id.end()) {
+        const auto nameIt = name2id.find(name);
+        if (nameIt == name2id.end()) {
             return std::nullopt;
         }
 
@@ -107,28 +105,29 @@ public:
 
     /// @return a copy of the schema descriptor, or std::nullopt if the schema is unknown.
     [[nodiscard]] std::optional<SchemaDescriptor> describe(SchemaId schema) const {
-        const auto it = id2entry.find(schema);
-        if (it == id2entry.end()) {
+        const auto it = id2name.find(schema);
+        if (it == id2name.end()) {
             return std::nullopt;
         }
         return it->second;
     }
 
     [[nodiscard]] bool contains(SchemaId schema) const {
-        return id2entry.contains(schema);
+        return id2name.contains(schema);
     }
 
     [[nodiscard]] std::size_t size() const {
-        return id2entry.size();
+        return id2name.size();
     }
 
 private:
-    using SchemaVersionMap = std::unordered_map<std::uint32_t, SchemaId>;
 
     std::uint64_t nextId{1u};
 
-    std::unordered_map<std::string, SchemaVersionMap, detail::TransparentStringHash, std::equal_to<>> name2version2id;
-    std::unordered_map<SchemaId, SchemaDescriptor>                                                    id2entry;
+    using Version2IdMap = std::unordered_map<std::uint32_t, SchemaId>;
+    std::unordered_map<std::string, Version2IdMap, detail::TransparentStringHash, std::equal_to<>> name2id;
+
+    std::unordered_map<SchemaId, SchemaDescriptor> id2name;
 };
 
 }  // namespace ebe::impl

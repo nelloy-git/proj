@@ -1,0 +1,18 @@
+// Test-only schema with nested tables, strings and vectors: it exercises the recursive part of the payload
+// verifier, which the flat Ping/Pong schemas do not reach.
+
+namespace ebe.test;
+
+table Item {
+    name:string;
+    value:int;
+}
+
+table Nested {
+    label:string;
+    items:[Item];
+    values:[int];
+}
+
+root_type Nested;
+file_identifier "NEST";

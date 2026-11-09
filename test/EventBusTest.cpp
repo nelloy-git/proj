@@ -2,6 +2,7 @@
 
 #include "Ping_generated.h"
 #include "Pong_generated.h"
+#include "Nested_generated.h"
 
 #include <flatbuffers/flatbuffers.h>
 #include <gtest/gtest.h>
@@ -49,6 +50,25 @@ flatbuffers::DetachedBuffer makePong(std::int32_t value) {
     return builder.Release();
 }
 
+/// Builds a payload with a string, a vector of tables and a vector of scalars.
+flatbuffers::DetachedBuffer makeNested() {
+    flatbuffers::FlatBufferBuilder builder;
+
+    const auto label = builder.CreateString("root");
+
+    std::vector<flatbuffers::Offset<ebe::test::Item>> items;
+    items.push_back(ebe::test::CreateItemDirect(builder, "first", 1));
+    items.push_back(ebe::test::CreateItemDirect(builder, "second", 2));
+    const auto itemsVector = builder.CreateVector(items);
+
+    const std::vector<std::int32_t> values{1, 2, 3};
+    const auto                      valuesVector = builder.CreateVector(values);
+
+    ebe::test::FinishNestedBuffer(builder,
+                                  ebe::test::CreateNested(builder, label, itemsVector, valuesVector));
+    return builder.Release();
+}
+
 Payload asPayload(const flatbuffers::DetachedBuffer& buffer) {
     return Payload{buffer.data(), static_cast<std::uint32_t>(buffer.size())};
 }
@@ -67,6 +87,14 @@ Result onBytes(void* object, EventId event, Payload payload) {
         sink->bytes.assign(payload.data, payload.data + payload.size);
     }
     return Result::COMPLETE;
+}
+
+/// Rejects every payload, so the tests can exercise the rejected-subscriber path with a valid payload.
+Result onReject(void* object, EventId event, Payload payload) {
+    static_cast<void>(object);
+    static_cast<void>(event);
+    static_cast<void>(payload);
+    return Result::REJECTED;
 }
 
 /// Registers the Ping schema and the Ping event.
@@ -237,11 +265,11 @@ TEST(EventBus, ExecuteAllCountsRejectedSubscribers) {
     Fixture fixture;
     Sink    sink;
 
-    const auto subscriber = fixture.bus.registerSubscriber(&sink, &onPing).value();
+    const auto subscriber = fixture.bus.registerSubscriber(&sink, &onReject).value();
     ASSERT_TRUE(fixture.bus.subscribe(fixture.event, subscriber));
 
-    // A Pong buffer is structurally valid but fails the Ping verifier inside the subscriber.
-    const auto buffer = makePong(1);
+    // A valid Ping payload reaches the subscriber, which rejects it.
+    const auto buffer = makePing(1);
     ASSERT_TRUE(fixture.bus.publish(fixture.event, asPayload(buffer)).has_value());
 
     const auto dispatched = fixture.bus.executeAll();
@@ -421,5 +449,211 @@ TEST(EventBus, SnapshotReflectsSubscriptionChanges) {
     const auto report = fixture.bus.publish(fixture.event, asPayload(buffer));
     ASSERT_TRUE(report.has_value());
     EXPECT_EQ(report->queued, 0u);
+}
+
+namespace {
+
+/// Registers the Ping schema together with its embedded binary schema and the Ping event.
+struct BinarySchemaFixture {
+    EventBus bus;
+    SchemaId schema{0};
+    EventId  event{0};
+
+    BinarySchemaFixture() {
+        schema = bus.registerSchema("Ping",
+                                    1u,
+                                    "PING",
+                                    ebe::test::Ping::BinarySchema::data(),
+                                    ebe::test::Ping::BinarySchema::size())
+                     .value();
+        event = bus.registerEvent("Ping", schema).value();
+    }
+};
+
+/// A buffer that carries the PING file identifier but whose root offset points far beyond the buffer, so only
+/// the binary schema check can reject it.
+std::vector<std::uint8_t> makeCorruptPing() {
+    std::vector<std::uint8_t> payload(16, 0u);
+    payload[0] = 0xFF;
+    payload[1] = 0xFF;
+    payload[2] = 0xFF;
+    payload[3] = 0x7F;
+    payload[4] = 'P';
+    payload[5] = 'I';
+    payload[6] = 'N';
+    payload[7] = 'G';
+    return payload;
+}
+
+}  // namespace
+
+TEST(EventBus, AcceptsPayloadMatchingBinarySchema) {
+    BinarySchemaFixture fixture;
+    Sink                sink;
+
+    const auto subscriber = fixture.bus.registerSubscriber(&sink, &onPing).value();
+    ASSERT_TRUE(fixture.bus.subscribe(fixture.event, subscriber));
+
+    const auto buffer = makePing(42);
+    const auto report = fixture.bus.publish(fixture.event, asPayload(buffer));
+    ASSERT_TRUE(report.has_value());
+    EXPECT_EQ(report->queued, 1u);
+    EXPECT_EQ(report->rejected, 0u);
+
+    const auto dispatched = fixture.bus.executeAll();
+    EXPECT_EQ(dispatched.completed, 1u);
+    ASSERT_EQ(sink.values.size(), 1u);
+    EXPECT_EQ(sink.values.front(), 42);
+}
+
+TEST(EventBus, RejectsPayloadWithWrongFileIdentifier) {
+    BinarySchemaFixture fixture;
+    Sink                sink;
+
+    const auto subscriber = fixture.bus.registerSubscriber(&sink, &onPing).value();
+    ASSERT_TRUE(fixture.bus.subscribe(fixture.event, subscriber));
+
+    const auto buffer = makePong(7);
+    const auto report = fixture.bus.publish(fixture.event, asPayload(buffer));
+    ASSERT_TRUE(report.has_value());
+    EXPECT_EQ(report->queued, 0u);
+    EXPECT_EQ(report->rejected, 1u);
+    EXPECT_EQ(fixture.bus.pendingCount(), 0u);
+}
+
+TEST(EventBus, RejectsPayloadThatFailsBinarySchemaVerification) {
+    BinarySchemaFixture fixture;
+    Sink                sink;
+
+    const auto subscriber = fixture.bus.registerSubscriber(&sink, &onPing).value();
+    ASSERT_TRUE(fixture.bus.subscribe(fixture.event, subscriber));
+
+    const auto payload = makeCorruptPing();
+    const auto report =
+        fixture.bus.publish(fixture.event, Payload{payload.data(), static_cast<std::uint32_t>(payload.size())});
+    ASSERT_TRUE(report.has_value());
+    EXPECT_EQ(report->queued, 0u);
+    EXPECT_EQ(report->rejected, 1u);
+    EXPECT_EQ(fixture.bus.pendingCount(), 0u);
+}
+
+TEST(EventBus, RejectsSharedPayloadThatFailsBinarySchemaVerification) {
+    BinarySchemaFixture fixture;
+    Sink                sink;
+
+    const auto subscriber = fixture.bus.registerSubscriber(&sink, &onPing).value();
+    ASSERT_TRUE(fixture.bus.subscribe(fixture.event, subscriber));
+
+    const auto payload = std::make_shared<const std::vector<std::uint8_t>>(16, 0u);
+    const auto report  = fixture.bus.publish(fixture.event, payload);
+    ASSERT_TRUE(report.has_value());
+    EXPECT_EQ(report->queued, 0u);
+    EXPECT_EQ(report->rejected, 1u);
+    EXPECT_EQ(fixture.bus.pendingCount(), 0u);
+}
+
+TEST(EventBus, RejectsInvalidBinarySchemaAtRegistration) {
+    EventBus bus;
+
+    const std::uint8_t garbage[8] = {};
+    EXPECT_FALSE(bus.registerSchema("Ping", 1u, "PING", garbage, sizeof(garbage)).has_value());
+    EXPECT_EQ(bus.schemaCount(), 0u);
+}
+
+TEST(EventBus, RejectsConflictingBinarySchemaForReusedSchema) {
+    EventBus bus;
+
+    // Same (name, version, file identifier) but a different layout: the second registration must not silently
+    // reuse the first schema.
+    ASSERT_TRUE(bus.registerSchema("Ping",
+                                   1u,
+                                   "PING",
+                                   ebe::test::Ping::BinarySchema::data(),
+                                   ebe::test::Ping::BinarySchema::size())
+                    .has_value());
+
+    EXPECT_FALSE(bus.registerEvent("Pong",
+                                   "Ping",
+                                   1u,
+                                   "PING",
+                                   ebe::test::Pong::BinarySchema::data(),
+                                   ebe::test::Pong::BinarySchema::size())
+                     .has_value());
+}
+
+TEST(EventBus, UpgradesSchemaWithBinarySchema) {
+    EventBus bus;
+
+    const auto schema = bus.registerSchema("Ping", 1u, "PING").value();
+    const auto event  = bus.registerEvent("Ping", schema).value();
+
+    // Attaching a binary schema to an already registered (name, version) pair is allowed.
+    ASSERT_TRUE(bus.registerEvent("Ping2",
+                                  "Ping",
+                                  1u,
+                                  "PING",
+                                  ebe::test::Ping::BinarySchema::data(),
+                                  ebe::test::Ping::BinarySchema::size())
+                    .has_value());
+
+    Sink       sink;
+    const auto subscriber = bus.registerSubscriber(&sink, &onPing).value();
+    ASSERT_TRUE(bus.subscribe(event, subscriber));
+
+    // The original event now verifies against the attached binary schema.
+    const auto payload = makeCorruptPing();
+    const auto report  = bus.publish(event, Payload{payload.data(), static_cast<std::uint32_t>(payload.size())});
+    ASSERT_TRUE(report.has_value());
+    EXPECT_EQ(report->queued, 0u);
+    EXPECT_EQ(report->rejected, 1u);
+}
+
+TEST(EventBus, AcceptsNestedPayloadWithStringsAndVectors) {
+    EventBus bus;
+
+    const auto schema = bus.registerSchema("Nested",
+                                           1u,
+                                           "NEST",
+                                           ebe::test::Nested::BinarySchema::data(),
+                                           ebe::test::Nested::BinarySchema::size())
+                            .value();
+    const auto event = bus.registerEvent("Nested", schema).value();
+
+    ByteSink   sink;
+    const auto subscriber = bus.registerSubscriber(&sink, &onBytes).value();
+    ASSERT_TRUE(bus.subscribe(event, subscriber));
+
+    const auto buffer = makeNested();
+    const auto report = bus.publish(event, asPayload(buffer));
+    ASSERT_TRUE(report.has_value());
+    EXPECT_EQ(report->queued, 1u);
+    EXPECT_EQ(report->rejected, 0u);
+
+    const auto dispatched = bus.executeAll();
+    EXPECT_EQ(dispatched.completed, 1u);
+}
+
+TEST(EventBus, RejectsTruncatedNestedPayload) {
+    EventBus bus;
+
+    const auto schema = bus.registerSchema("Nested",
+                                           1u,
+                                           "NEST",
+                                           ebe::test::Nested::BinarySchema::data(),
+                                           ebe::test::Nested::BinarySchema::size())
+                            .value();
+    const auto event = bus.registerEvent("Nested", schema).value();
+
+    ByteSink   sink;
+    const auto subscriber = bus.registerSubscriber(&sink, &onBytes).value();
+    ASSERT_TRUE(bus.subscribe(event, subscriber));
+
+    // Keep the file identifier but drop the rest: the offsets now point past the end of the buffer.
+    const auto buffer = makeNested();
+    const auto report = bus.publish(event, Payload{buffer.data(), 8u});
+    ASSERT_TRUE(report.has_value());
+    EXPECT_EQ(report->queued, 0u);
+    EXPECT_EQ(report->rejected, 1u);
+    EXPECT_EQ(bus.pendingCount(), 0u);
 }
 

@@ -12,6 +12,8 @@ project(EventBasedExecution LANGUAGES C CXX)
 # Third-party dependencies
 set(FLATBUFFERS_INSTALL OFF CACHE BOOL "" FORCE)
 set(FLATBUFFERS_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+# Only the compiler is needed: the runtime is header-only, so nothing links libflatbuffers.
+set(FLATBUFFERS_BUILD_FLATLIB OFF CACHE BOOL "" FORCE)
 add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/3rd_party/flatbuffers" "${CMAKE_BINARY_DIR}/flatbuffers")
 
 set(BUILD_GMOCK ON CACHE BOOL "" FORCE)
@@ -19,10 +21,13 @@ set(INSTALL_GTEST OFF CACHE BOOL "" FORCE)
 add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/3rd_party/googletest" "${CMAKE_BINARY_DIR}/googletest")
 
 # Header-only part of the library: targets that only need the headers link this instead of `ebe`.
+# The flatbuffers headers are exposed here because the core verifies payloads against a binary schema without
+# linking libflatbuffers.
 add_library(ebe_headers INTERFACE)
 target_include_directories(ebe_headers
     INTERFACE
         "${CMAKE_CURRENT_SOURCE_DIR}/include"
+        "${CMAKE_CURRENT_SOURCE_DIR}/3rd_party/flatbuffers/include"
 )
 
 enable_testing()

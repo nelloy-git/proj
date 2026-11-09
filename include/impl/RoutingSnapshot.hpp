@@ -1,11 +1,13 @@
 #pragma once
 
 #include "../Id.hpp"
+#include "BinarySchema.hpp"
 #include "SubscriberRegistry.hpp"
 
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <string>
 #include <unordered_map>
 #include <vector>
 
@@ -22,6 +24,15 @@ struct RoutingSnapshot {
     struct Route {
         std::optional<SchemaId>                             schema;
         std::vector<std::shared_ptr<const SubscriberState>> subscribers;
+
+        /// Binary schema of `schema`, or nullptr when the schema was registered without one. The snapshot owns
+        /// only the pointer: Registry keeps the BinarySchema alive for its whole lifetime, so the delivery path
+        /// can verify a payload without a lock.
+        const BinarySchema* binarySchema{nullptr};
+
+        /// Copy of the schema's file identifier, empty when the schema has none. Copied rather than referenced
+        /// because a snapshot outlives the schema it was built from.
+        std::string fileIdentifier;
     };
 
     std::unordered_map<std::uint64_t, Route> events;

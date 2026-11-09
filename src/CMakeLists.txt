@@ -6,5 +6,4 @@ target_link_libraries(ebe
     PUBLIC
         ebe_headers
         ebe_schemas
-        flatbuffers
 )

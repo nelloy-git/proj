@@ -24,7 +24,6 @@ foreach(extension IN ITEMS ping_extension pong_extension logger_extension)
         PRIVATE
             ebe_headers
             ebe_demo_schemas
-            flatbuffers
     )
 endforeach()
 
@@ -33,7 +32,6 @@ target_link_libraries(ExtensionDemo
     PRIVATE
         ebe
         ebe_demo_schemas
-        flatbuffers
         ${CMAKE_DL_LIBS}
 )
 set_target_properties(ExtensionDemo PROPERTIES ENABLE_EXPORTS ON)

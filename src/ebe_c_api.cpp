@@ -2,9 +2,6 @@
 
 #include "impl/EventBus.hpp"
 
-#include <flatbuffers/flatbuffers.h>
-#include <flatbuffers/reflection.h>
-
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -15,7 +12,6 @@
 #include <new>
 #include <optional>
 #include <string_view>
-#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -83,11 +79,6 @@ struct ebe_bus {
     ebe::impl::EventBus                       bus;
     std::vector<std::unique_ptr<CSubscriber>> adapters;
 
-    /// Owned binary schemas (BFBS) per schema id. std::unordered_map is node-based, so references to the mapped
-    /// vectors stay valid across rehash; the parsed reflection::Schema points into these bytes.
-    std::unordered_map<std::uint64_t, std::vector<std::uint8_t>> schemaBytes;
-    std::unordered_map<std::uint64_t, const reflection::Schema*> schemaRoots;
-
     std::shared_ptr<MessagePool> messagePool{std::make_shared<MessagePool>()};
 };
 
@@ -107,65 +98,7 @@ bool validBfbs(const std::uint8_t* bfbs, std::uint64_t bfbsSize) noexcept {
     if (bfbsSize > std::numeric_limits<std::size_t>::max()) {
         return false;
     }
-    flatbuffers::Verifier verifier(bfbs, static_cast<std::size_t>(bfbsSize));
-    return verifier.VerifyBuffer<reflection::Schema>(reflection::SchemaIdentifier());
-}
-
-/// Copies `bfbs` into the bus and parses it.
-///
-/// @return false when the schema already carries different bytes, i.e. two callers disagree about the layout
-///         behind the same (name, version).
-bool attachBfbs(ebe_bus& bus, std::uint64_t schemaId, const std::uint8_t* bfbs, std::uint64_t bfbsSize) {
-    if (bfbs == nullptr or bfbsSize == 0) {
-        return true;
-    }
-    const auto size = static_cast<std::size_t>(bfbsSize);
-
-    const auto existing = bus.schemaBytes.find(schemaId);
-    if (existing != bus.schemaBytes.end()) {
-        return existing->second.size() == size and std::memcmp(existing->second.data(), bfbs, size) == 0;
-    }
-
-    auto& bytes = bus.schemaBytes[schemaId];
-    bytes.assign(bfbs, bfbs + size);
-    bus.schemaRoots.emplace(schemaId, flatbuffers::GetRoot<reflection::Schema>(bytes.data()));
-    return true;
-}
-
-/// Verifies `data`/`size` against the schema bound to `descriptor`.
-///
-/// @return true when the payload may be dispatched.
-bool verifyPayload(const ebe_bus&                              bus,
-                   const ebe::impl::EventBus::EventDescriptor& descriptor,
-                   const std::uint8_t*                         data,
-                   std::uint64_t                               size) {
-    if (not descriptor.schemaId.has_value()) {
-        return true;
-    }
-
-    const auto schema = bus.bus.describeSchema(*descriptor.schemaId);
-    if (schema.has_value() and not schema->fileIdentifier.empty()) {
-        constexpr std::size_t IDENTIFIER_END = 2 * sizeof(std::uint32_t);
-        if (data == nullptr or size < IDENTIFIER_END
-            or not flatbuffers::BufferHasIdentifier(data, schema->fileIdentifier.c_str())) {
-            return false;
-        }
-    }
-
-    // When the schema was registered with its binary schema, verify the payload against it. This is the only
-    // check that catches a payload produced by a different layout behind the same file identifier, and it runs
-    // once per publish instead of once per subscriber.
-    const auto rootIt = bus.schemaRoots.find(descriptor.schemaId->value);
-    if (rootIt != bus.schemaRoots.end()) {
-        const auto* reflectionSchema = rootIt->second;
-        const auto* root             = reflectionSchema->root_table();
-        if (root == nullptr or data == nullptr
-            or not flatbuffers::Verify(*reflectionSchema, *root, data, static_cast<std::size_t>(size))) {
-            return false;
-        }
-    }
-
-    return true;
+    return ebe::impl::isValidBinarySchema(bfbs, static_cast<std::size_t>(bfbsSize));
 }
 
 }  // namespace
@@ -269,12 +202,12 @@ ebe_status EBE_CALL ebe_register_schema(ebe_bus* bus, const ebe_schema_info* inf
         }
 
         const auto id = bus->bus.registerSchema(
-            info->name, info->version, info->file_identifier == nullptr ? std::string_view{} : info->file_identifier);
+            info->name,
+            info->version,
+            info->file_identifier == nullptr ? std::string_view{} : info->file_identifier,
+            info->bfbs,
+            static_cast<std::size_t>(info->bfbs_size));
         if (not id.has_value()) {
-            return EBE_STATUS_INTERNAL;
-        }
-        if (not attachBfbs(*bus, id->value, info->bfbs, info->bfbs_size)) {
-            static_cast<void>(bus->bus.unregisterSchema(*id));
             return EBE_STATUS_INTERNAL;
         }
         *out_schema = id->value;
@@ -291,8 +224,6 @@ ebe_status EBE_CALL ebe_unregister_schema(ebe_bus* bus, ebe_schema_id schema) {
         if (not bus->bus.unregisterSchema(ebe::SchemaId{schema})) {
             return EBE_STATUS_UNKNOWN_SCHEMA;
         }
-        bus->schemaBytes.erase(schema);
-        bus->schemaRoots.erase(schema);
         return EBE_STATUS_OK;
     });
 }
@@ -388,28 +319,25 @@ ebe_status EBE_CALL ebe_register_event_with_schema(ebe_bus*               bus,
                 return EBE_STATUS_ALREADY_EXISTS;
             }
             if (info->bfbs != nullptr and info->bfbs_size != 0) {
-                const auto bytes = bus->schemaBytes.find(existingSchema->value);
-                if (bytes != bus->schemaBytes.end()
-                    and (bytes->second.size() != info->bfbs_size
-                         or std::memcmp(bytes->second.data(), info->bfbs, static_cast<std::size_t>(info->bfbs_size))
+                const auto* existingBinary = bus->bus.binarySchemaOf(*existingSchema);
+                if (existingBinary != nullptr
+                    and (existingBinary->bytes.size() != info->bfbs_size
+                         or std::memcmp(existingBinary->bytes.data(),
+                                        info->bfbs,
+                                        static_cast<std::size_t>(info->bfbs_size))
                                 != 0)) {
                     return EBE_STATUS_ALREADY_EXISTS;
                 }
             }
         }
 
-        const auto id = bus->bus.registerEvent(name, info->name, info->version, identifier);
+        const auto id = bus->bus.registerEvent(name,
+                                               info->name,
+                                               info->version,
+                                               identifier,
+                                               info->bfbs,
+                                               static_cast<std::size_t>(info->bfbs_size));
         if (not id.has_value()) {
-            return EBE_STATUS_INTERNAL;
-        }
-
-        const auto schemaId = bus->bus.findSchema(info->name, info->version);
-        if (not schemaId.has_value()) {
-            static_cast<void>(bus->bus.unregisterEvent(*id));
-            return EBE_STATUS_INTERNAL;
-        }
-        if (not attachBfbs(*bus, schemaId->value, info->bfbs, info->bfbs_size)) {
-            static_cast<void>(bus->bus.unregisterEvent(*id));
             return EBE_STATUS_INTERNAL;
         }
 
@@ -682,22 +610,10 @@ ebe_status EBE_CALL ebe_publish(ebe_bus*             bus,
     }
 
     return guard([&] {
-        const auto eventId    = ebe::EventId{event};
-        const auto descriptor = bus->bus.describe(eventId);
-        if (not descriptor.has_value()) {
-            return EBE_STATUS_UNKNOWN_EVENT;
-        }
-
-        if (not verifyPayload(*bus, *descriptor, payload.data, payload.size)) {
-            out_report->queued    = 0;
-            out_report->dropped   = 0;
-            out_report->completed = 0;
-            out_report->rejected  = bus->bus.subscriberCount(eventId);
-            return EBE_STATUS_OK;
-        }
-
+        // The bus verifies the payload against the event's schema before queueing it, so a payload that does not
+        // match is reported as rejected instead of reaching a subscriber.
         const auto published = bus->bus.publish(
-            eventId, ebe::impl::Payload{payload.data, static_cast<std::uint32_t>(payload.size)});
+            ebe::EventId{event}, ebe::impl::Payload{payload.data, static_cast<std::uint32_t>(payload.size)});
         if (not published.has_value()) {
             return EBE_STATUS_UNKNOWN_EVENT;
         }
@@ -719,25 +635,12 @@ ebe_status EBE_CALL ebe_publish_message(ebe_bus*             bus,
     }
 
     return guard([&] {
-        const auto eventId    = ebe::EventId{event};
-        const auto descriptor = bus->bus.describe(eventId);
-        if (not descriptor.has_value()) {
-            return EBE_STATUS_UNKNOWN_EVENT;
-        }
-
-        const auto* data = message->bytes ? message->bytes->data() : nullptr;
-        const auto  size = message->bytes ? static_cast<std::uint64_t>(message->bytes->size()) : 0;
-        if (not verifyPayload(*bus, *descriptor, data, size)) {
-            out_report->queued    = 0;
-            out_report->dropped   = 0;
-            out_report->completed = 0;
-            out_report->rejected  = bus->bus.subscriberCount(eventId);
-            return EBE_STATUS_OK;
-        }
-
+        // The bus verifies the payload against the event's schema before queueing it, so a payload that does not
+        // match is reported as rejected instead of reaching a subscriber.
+        //
         // The queue entries share ownership of the message bytes, so the caller may release its own reference
         // as soon as this call returns.
-        const auto published = bus->bus.publish(eventId, message->bytes);
+        const auto published = bus->bus.publish(ebe::EventId{event}, message->bytes);
         if (not published.has_value()) {
             return EBE_STATUS_UNKNOWN_EVENT;
         }
