@@ -6,9 +6,11 @@ set(EBE_TESTS
     CApiTest
     RegistryTest
     EventNameRegistryTest
+    StringRegistryTest
     SchemaRegistryTest
     EventRegistryTest
     SubscriberRoutesTest
+    SubscriberStateTest
 )
 
 # EventBusTest is optional while the new EventBus test suite is being written.

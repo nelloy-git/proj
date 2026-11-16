@@ -19,35 +19,6 @@
 
 namespace ebe::impl {
 
-/// Aggregated outcome of EventBus::publish().
-struct PublishReport {
-    std::size_t queued{0};    ///< Entries appended to the queue.
-    std::size_t dropped{0};   ///< Entries lost because the queue was full.
-    std::size_t rejected{0};  ///< Entries rejected before they reached the queue.
-
-    [[nodiscard]] constexpr bool ok() const noexcept {
-        return dropped == 0 and rejected == 0;
-    }
-
-    [[nodiscard]] constexpr std::size_t total() const noexcept {
-        return queued + dropped + rejected;
-    }
-};
-
-/// Aggregated outcome of EventBus::executeAll().
-struct DispatchReport {
-    std::size_t completed{0};  ///< Subscribers that returned Result::COMPLETE.
-    std::size_t rejected{0};   ///< Subscribers that returned Result::REJECTED or disappeared.
-
-    [[nodiscard]] constexpr bool ok() const noexcept {
-        return rejected == 0;
-    }
-
-    [[nodiscard]] constexpr std::size_t total() const noexcept {
-        return completed + rejected;
-    }
-};
-
 /// Event bus: registration, routing and a bounded deferred-delivery queue.
 ///
 /// Registration is delegated to Registry, so the bus exposes the same name, schema and event API. Subscribers
@@ -65,9 +36,6 @@ struct DispatchReport {
 /// counted in PublishReport::dropped.
 class EventBus {
 public:
-    using SchemaDescriptor = Registry::SchemaDescriptor;
-    using EventDescriptor  = Registry::EventDescriptor;
-
     EventBus()  = default;
     ~EventBus() = default;
 
@@ -206,7 +174,7 @@ public:
     /// Registers a type-erased subscriber.
     ///
     /// @return std::nullopt if `object` or `process` is null or the identifier space is exhausted.
-    [[nodiscard]] std::optional<SubscriberId> registerSubscriber(void* object, ProcessFn process) {
+    [[nodiscard]] std::optional<SubscriberId> registerSubscriber(void* object, SubscriberProcessFn process) {
         return registry_.registerSubscriber(object, process);
     }
 
@@ -250,8 +218,8 @@ public:
             return report;
         }
 
-        if ((payload.data == nullptr and payload.size != 0) or (route->schema.has_value() and payload.empty())
-            or not payloadMatchesRoute(*route, payload.data, payload.size)) {
+        if ((payload.data == nullptr and payload.size != 0) or (route->schema.has_value() and payload.empty()) or
+            not payloadMatchesRoute(*route, payload.data, payload.size)) {
             report.rejected = route->subscribers.size();
             return report;
         }
@@ -266,7 +234,7 @@ public:
         for (const auto& subscriber : route->subscribers) {
             PublishData entry;
             entry.event = event;
-            entry.state = subscriber.get();
+            entry.state = subscriber;
             entry.size  = payload.size;
             if (payload.size <= INLINE_PAYLOAD_CAPACITY) {
                 if (payload.size != 0) {
@@ -308,9 +276,9 @@ public:
 
         const auto* data = payload ? payload->data() : nullptr;
         const auto  size = payload ? payload->size() : 0;
-        if ((payload and payload->size() > std::numeric_limits<std::uint32_t>::max())
-            or (route->schema.has_value() and (not payload or payload->empty()))
-            or not payloadMatchesRoute(*route, data, size)) {
+        if ((payload and payload->size() > std::numeric_limits<std::uint32_t>::max()) or
+            (route->schema.has_value() and (not payload or payload->empty())) or
+            not payloadMatchesRoute(*route, data, size)) {
             report.rejected = route->subscribers.size();
             return report;
         }
@@ -318,7 +286,7 @@ public:
         for (const auto& subscriber : route->subscribers) {
             PublishData entry;
             entry.event = event;
-            entry.state = subscriber.get();
+            entry.state = subscriber;
             entry.size  = payload ? static_cast<std::uint32_t>(payload->size()) : 0;
             entry.heap  = payload;
 
@@ -344,15 +312,16 @@ public:
             return std::nullopt;
         }
 
-        const auto* state = entry->state;
-        if (state == nullptr or not state->alive.load(std::memory_order_acquire)) {
+        // Keep the Subscriber alive for the whole callback: the entry owns a shared_ptr, so a concurrent
+        // unregisterSubscriber() cannot destroy it under us.
+        const auto state = entry->state;
+        if (state == nullptr) {
             return Result::REJECTED;
         }
 
-        const auto payload = entry->size == 0
-                                 ? Payload{}
-                                 : Payload{entry->data(), static_cast<std::uint32_t>(entry->size)};
-        return state->process(state->object, entry->event, payload);
+        const auto payload =
+            entry->size == 0 ? Payload{} : Payload{entry->data(), static_cast<std::uint32_t>(entry->size)};
+        return state->dispatch(entry->event, payload).value_or(Result::REJECTED);
     }
 
     /// Drains the queue, processing every entry.
@@ -401,8 +370,8 @@ private:
         // A FlatBuffers file identifier is always four characters. Anything else is not a usable identifier, so
         // the check is skipped rather than rejecting every payload.
         constexpr std::size_t FILE_IDENTIFIER_LENGTH = 4;
-        if (route.fileIdentifier.size() == FILE_IDENTIFIER_LENGTH
-            and not hasFileIdentifier(data, size, route.fileIdentifier)) {
+        if (route.fileIdentifier.size() == FILE_IDENTIFIER_LENGTH and
+            not hasFileIdentifier(data, size, route.fileIdentifier)) {
             return false;
         }
         if (route.binarySchema != nullptr and not verifyPayload(*route.binarySchema, data, size)) {
@@ -416,11 +385,11 @@ private:
     static constexpr std::size_t INLINE_PAYLOAD_CAPACITY = 64;
 
     struct PublishData {
-        EventId                event{};
-        const SubscriberState* state{nullptr};
-        std::uint32_t          size{0};
+        EventId                                           event{};
+        std::shared_ptr<const Subscriber<>>               state;
+        std::uint32_t                                     size{0};
         std::array<std::uint8_t, INLINE_PAYLOAD_CAPACITY> inlineData{};
-        std::shared_ptr<const std::vector<std::uint8_t>>   heap;
+        std::shared_ptr<const std::vector<std::uint8_t>>  heap;
 
         /// @return the payload bytes, or nullptr for an empty payload.
         [[nodiscard]] const std::uint8_t* data() const noexcept {

@@ -7,9 +7,12 @@
 #include <flatbuffers/flatbuffers.h>
 #include <gtest/gtest.h>
 
+#include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -258,7 +261,7 @@ TEST(EventBus, PublishesSchemaLessEventWithEmptyPayload) {
 TEST(EventBus, PublishUnknownEventReturnsNullopt) {
     EventBus bus;
 
-    EXPECT_FALSE(bus.publish(EventId{42u}, Payload{}).has_value());
+    EXPECT_FALSE(bus.publish(ebe::EventId{42u}, Payload{}).has_value());
 }
 
 TEST(EventBus, ExecuteAllCountsRejectedSubscribers) {
@@ -320,6 +323,61 @@ TEST(EventBus, UnregisterSubscriberRemovesSubscriptions) {
     EXPECT_TRUE(fixture.bus.unregisterSubscriber(subscriber));
     EXPECT_FALSE(fixture.bus.hasSubscriber(subscriber));
     EXPECT_EQ(fixture.bus.subscriberCount(fixture.event), 0u);
+}
+
+/// Protocol D: unregisterSubscriber() blocks until the in-flight callback returns, so the caller may destroy
+/// the subscriber's `object` as soon as it returns.
+TEST(EventBus, UnregisterSubscriberWaitsForInFlightCallback) {
+    EventBus   bus;
+    const auto event = bus.registerEvent("Ping").value();
+
+    struct BlockingSink {
+        std::atomic<bool>* entered{nullptr};
+        std::atomic<bool>* release{nullptr};
+    };
+
+    std::atomic<bool> entered{false};
+    std::atomic<bool> release{false};
+    BlockingSink      sink{&entered, &release};
+
+    const auto blockingProcess = [](void* object, ebe::EventId, Payload) -> Result {
+        auto* state = static_cast<BlockingSink*>(object);
+        state->entered->store(true, std::memory_order_release);
+        while (not state->release->load(std::memory_order_acquire)) {
+            std::this_thread::yield();
+        }
+        return Result::COMPLETE;
+    };
+
+    const auto subscriber = bus.registerSubscriber(&sink, +blockingProcess).value();
+    ASSERT_TRUE(bus.subscribe(event, subscriber));
+
+    const auto ping = makePing(1);
+    ASSERT_TRUE(bus.publish(event, Payload{ping.data(), static_cast<std::uint32_t>(ping.size())}).has_value());
+
+    std::thread worker([&] {
+        (void)bus.executeNext();  // enters the callback and blocks there
+    });
+
+    while (not entered.load(std::memory_order_acquire)) {
+        std::this_thread::yield();
+    }
+
+    std::atomic<bool> unregisterReturned{false};
+    std::thread       unregisterer([&] {
+        (void)bus.unregisterSubscriber(subscriber);
+        unregisterReturned.store(true, std::memory_order_release);
+    });
+
+    // unregisterSubscriber() must not return while the callback is still running.
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    EXPECT_FALSE(unregisterReturned.load(std::memory_order_acquire));
+
+    release.store(true, std::memory_order_release);
+    worker.join();
+    unregisterer.join();
+
+    EXPECT_TRUE(unregisterReturned.load(std::memory_order_acquire));
 }
 
 TEST(EventBus, RejectsDuplicateSubscription) {

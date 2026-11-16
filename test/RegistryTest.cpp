@@ -398,7 +398,7 @@ TEST(RegistryConcurrency, RegistersNamesFromManyThreads) {
 namespace {
 
 using ebe::SubscriberId;
-using ebe::impl::ProcessFn;
+using ebe::impl::SubscriberProcessFn;
 using ebe::impl::Result;
 
 Result noopProcess(void*, EventId, ebe::impl::Payload) {

@@ -1,10 +1,11 @@
 #pragma once
 
-#include "../Id.hpp"
+#include "Id.h"
+#include "IdHash.hpp"
 
-#include <algorithm>
 #include <cstddef>
-#include <cstdint>
+#include <flat_set>
+#include <mutex>
 #include <span>
 #include <unordered_map>
 #include <vector>
@@ -15,102 +16,129 @@ namespace ebe::impl {
 ///
 /// This is a plain data structure: it performs no locking and does not know about the event, name or
 /// schema registries. Registry coordinates those and owns the mutex.
+///
+/// Besides the event -> subscribers map it keeps the reverse subscriber -> events index, so removing a
+/// subscriber touches only the events it is actually subscribed to instead of every event in the bus.
+/// Both maps are updated together and always mirror each other.
 class SubscriberRoutes {
 public:
     /// Subscribes `subscriber` to `event`.
     ///
     /// @return false if the subscription already exists.
     [[nodiscard]] bool subscribe(EventId event, SubscriberId subscriber) {
-        auto&      route    = routes[event.value];
-        const auto existing = std::find_if(route.begin(), route.end(), [subscriber](SubscriberId candidate) {
-            return candidate.value == subscriber.value;
-        });
-        if (existing != route.end()) {
-            return false;
-        }
+        std::lock_guard lg{mutex_};
 
-        route.push_back(subscriber);
-        return true;
+        const auto [_, success] = routes_[event].emplace(subscriber);
+        if (success) {
+            subscriptions_[subscriber].emplace(event);
+        }
+        return success;
     }
 
     /// Removes the subscription.
     ///
     /// @return false if the subscription does not exist.
     [[nodiscard]] bool unsubscribe(EventId event, SubscriberId subscriber) {
-        const auto routeIt = routes.find(event.value);
-        if (routeIt == routes.end()) {
+        std::lock_guard lg{mutex_};
+
+        const auto routeIt = routes_.find(event);
+        if (routeIt == routes_.end()) {
+            return false;
+        }
+        if (not routeIt->second.erase(subscriber)) {
             return false;
         }
 
-        auto&      route    = routeIt->second;
-        const auto existing = std::find_if(route.begin(), route.end(), [subscriber](SubscriberId candidate) {
-            return candidate.value == subscriber.value;
-        });
-        if (existing == route.end()) {
-            return false;
+        const auto subscriptionIt = subscriptions_.find(subscriber);
+        if (subscriptionIt != subscriptions_.end()) {
+            subscriptionIt->second.erase(event);
+            if (subscriptionIt->second.empty()) {
+                subscriptions_.erase(subscriptionIt);
+            }
         }
-
-        route.erase(existing);
-        if (route.empty()) {
-            routes.erase(routeIt);
+        if (routeIt->second.empty()) {
+            routes_.erase(routeIt);
         }
         return true;
     }
 
     /// Removes every subscription of `event`.
     void removeEvent(EventId event) {
-        routes.erase(event.value);
+        std::lock_guard lg{mutex_};
+
+        const auto routeIt = routes_.find(event);
+        if (routeIt == routes_.end()) {
+            return;
+        }
+
+        for (const auto subscriber : routeIt->second) {
+            const auto subscriptionIt = subscriptions_.find(subscriber);
+            if (subscriptionIt == subscriptions_.end()) {
+                continue;
+            }
+            subscriptionIt->second.erase(event);
+            if (subscriptionIt->second.empty()) {
+                subscriptions_.erase(subscriptionIt);
+            }
+        }
+        routes_.erase(routeIt);
     }
 
     /// Removes every subscription that references `subscriber`.
     void removeSubscriber(SubscriberId subscriber) {
-        for (auto it = routes.begin(); it != routes.end();) {
-            std::erase_if(it->second, [subscriber](SubscriberId candidate) {
-                return candidate.value == subscriber.value;
-            });
-            if (it->second.empty()) {
-                it = routes.erase(it);
-            } else {
-                ++it;
+        std::lock_guard lg{mutex_};
+
+        const auto subscriptionIt = subscriptions_.find(subscriber);
+        if (subscriptionIt == subscriptions_.end()) {
+            return;
+        }
+
+        for (const auto event : subscriptionIt->second) {
+            const auto routeIt = routes_.find(event);
+            if (routeIt == routes_.end()) {
+                continue;
+            }
+            routeIt->second.erase(subscriber);
+            if (routeIt->second.empty()) {
+                routes_.erase(routeIt);
             }
         }
+        subscriptions_.erase(subscriptionIt);
     }
 
     /// @return a copy of the subscribers of `event`.
     [[nodiscard]] std::vector<SubscriberId> subscribersOf(EventId event) const {
-        const auto it = routes.find(event.value);
-        if (it == routes.end()) {
-            return {};
-        }
-        return it->second;
-    }
+        std::lock_guard lg{mutex_};
 
-    /// @return a view of the subscribers of `event`, without copying them.
-    ///
-    /// The view is valid until the next mutation of this index.
-    [[nodiscard]] std::span<const SubscriberId> subscribersOfView(EventId event) const noexcept {
-        const auto it = routes.find(event.value);
-        if (it == routes.end()) {
+        const auto it = routes_.find(event);
+        if (it == routes_.end()) {
             return {};
         }
-        return it->second;
+        return {it->second.begin(), it->second.end()};
     }
 
     [[nodiscard]] std::size_t subscriberCount(EventId event) const {
-        const auto it = routes.find(event.value);
-        if (it == routes.end()) {
-            return 0;
-        }
-        return it->second.size();
+        std::lock_guard lg{mutex_};
+
+        const auto it = routes_.find(event);
+        return it == routes_.end() ? 0 : it->second.size();
     }
 
     /// @return the number of events that currently have at least one subscriber.
     [[nodiscard]] std::size_t routeCount() const {
-        return routes.size();
+        std::lock_guard lg{mutex_};
+
+        return routes_.size();
     }
 
 private:
-    std::unordered_map<std::uint64_t, std::vector<SubscriberId>> routes;
+    std::mutex mutex_;
+
+    std::unordered_map<EventId, std::flat_set<SubscriberId>> routes_;
+
+    /// Reverse of `routes`: the events every subscriber is subscribed to. Kept in sync with `routes` so that
+    /// removeSubscriber() only visits the subscriber's own events.
+    std::unordered_map<SubscriberId, std::flat_set<EventId>> subscriptions_;
 };
 
 }  // namespace ebe::impl

@@ -57,7 +57,12 @@ public:
 
         const std::string_view name = it->second;
         id2name.erase(it);
-        name2id.erase(name);
+
+        // Heterogeneous erase is C++23; erase by iterator so this stays C++20.
+        const auto nameIt = name2id.find(name);
+        if (nameIt != name2id.end()) {
+            name2id.erase(nameIt);
+        }
         return true;
     }
 
