@@ -7,9 +7,11 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <mutex>
 #include <optional>
 #include <unordered_map>
 #include <utility>
+#include <vector>
 
 namespace ebe::impl {
 
@@ -35,6 +37,8 @@ public:
     [[nodiscard]] std::optional<::EventId> add(::ModuleId        moduleId,
                                                ::StringId        eventName,
                                                ::EventInternalId eventInternalId) {
+        std::lock_guard lg{mutex_};
+
         if (nextId == std::numeric_limits<std::uint64_t>::max()) {
             return std::nullopt;
         }
@@ -73,6 +77,8 @@ public:
     ///
     /// @return std::nullopt if the event is unknown.
     [[nodiscard]] std::optional<Descriptor> release(::EventId event) {
+        std::lock_guard lg{mutex_};
+
         const auto it = id2desc.find(event);
         if (it == id2desc.end()) {
             return std::nullopt;
@@ -102,6 +108,22 @@ public:
         }
 
         return desc;
+    }
+
+    [[nodiscard]] std::vector<::StringId> listEventNames(::ModuleId moduleId) const {
+        std::lock_guard lg{mutex_};
+
+        const auto moduleIt = desc2id.find(moduleId);
+        if (moduleIt == desc2id.end()) {
+            return {};
+        }
+
+        std::vector<::StringId> list;
+        for (const auto& [id, desc] : moduleIt->second) {
+            list.emplace_back(id);
+        }
+
+        return list;
     }
 
     [[nodiscard]] std::optional<::EventId> find(::ModuleId        moduleId,
@@ -138,7 +160,8 @@ public:
     }
 
 private:
-    std::uint64_t nextId{1u};
+    mutable std::mutex mutex_;
+    std::uint64_t      nextId{1u};
 
     using InternalId2EventIdMap = std::unordered_map<::EventInternalId, ::EventId>;
     using EventName2EventIdMap  = std::unordered_map<::StringId, InternalId2EventIdMap>;

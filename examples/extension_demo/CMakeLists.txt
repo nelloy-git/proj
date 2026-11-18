@@ -1,7 +1,4 @@
 # Demo schemas -> generated C++ headers.
-# --bfbs-gen-embed embeds the binary schema in <Type>_bfbs_generated.h, so the host can verify every payload
-# against the exact schema that produced it (see ebe_register_schema).
-set(FLATBUFFERS_FLATC_SCHEMA_EXTRA_ARGS "--bfbs-gen-embed")
 file(GLOB DEMO_SCHEMAS CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/schema/*.fbs")
 build_flatbuffers("${DEMO_SCHEMAS}" "" FbDemoSchemas "" "${CMAKE_CURRENT_BINARY_DIR}/schema" "" "")
 

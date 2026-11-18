@@ -3,8 +3,12 @@
 #include "Id.h"
 #include "IdHash.hpp"
 
+#include <cstddef>
+#include <cstdint>
+#include <limits>
 #include <mutex>
 #include <optional>
+#include <unordered_map>
 
 namespace ebe::impl {
 
@@ -57,7 +61,7 @@ public:
     }
 
 private:
-    std::mutex mutex_;
+    mutable std::mutex mutex_;
 
     std::uint64_t                          nextId_{1u};
     std::unordered_map<StringId, ModuleId> name2id_;

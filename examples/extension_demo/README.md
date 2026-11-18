@@ -29,25 +29,23 @@ events it needs by name through the C API:
 
 The event names (`Ping`, `Pong`, `Done`) are the documented contract between the host and its extensions.
 
-## Schema verification
+## Schema registration
 
-The host registers each schema together with its binary schema, which `flatc --bfbs-gen-embed` embeds in the
-generated header:
+The host registers each schema under a name. The pair (module, name) identifies the schema; the C API uses
+the default module. `flatc --bfbs-gen-embed` generates a header that exposes the binary schema (`.bfbs`):
 
 ```cpp
+#include "Ping_bfbs_generated.h"
+
 ebe_schema_info info{};
-info.name            = "Ping";
-info.version         = 1;
-info.file_identifier = "PING";
-info.bfbs            = ebe::demo::Ping::BinarySchema::data();
-info.bfbs_size       = ebe::demo::Ping::BinarySchema::size();
+info.name               = "Ping";
+info.binary_schema      = ebe::demo::PingBinarySchema::data();
+info.binary_schema_size = ebe::demo::PingBinarySchema::size();
 ebe_register_schema(bus, &info, &ping_schema);
 ```
 
-`ebe_publish` then verifies every payload against that binary schema before it reaches the queue, so a payload
-produced by a different layout is rejected once, in the host, instead of being re-verified by every subscriber.
-Extensions keep a cheap `flatbuffers::BufferHasIdentifier` check as a guard for a host that registered the
-schema without a binary schema.
+The bus does not validate payloads against a binary schema. Extensions keep a cheap
+`flatbuffers::BufferHasIdentifier` check as a guard against payloads produced by a different layout.
 
 ## Large payloads
 

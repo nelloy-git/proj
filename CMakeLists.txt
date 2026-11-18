@@ -32,6 +32,10 @@ target_include_directories(ebe_headers
 
 enable_testing()
 
+# Generate the binary schema next to the C++ headers (`*_bfbs_generated.h`). The core uses it to identify
+# schemas by content, so every schema target needs it. Set here so all subdirectories inherit the flags.
+set(FLATBUFFERS_FLATC_SCHEMA_EXTRA_ARGS "--cpp-std=C++17" "--cpp-static-reflection" "--bfbs-gen-embed")
+
 add_subdirectory(schema)
 add_subdirectory(src)
 add_subdirectory(examples)

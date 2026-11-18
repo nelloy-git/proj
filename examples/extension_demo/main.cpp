@@ -1,8 +1,11 @@
 #include "ebe_c_api.h"
 #include "ebe_extension.h"
 
+#include "Done_bfbs_generated.h"
 #include "Done_generated.h"
+#include "Ping_bfbs_generated.h"
 #include "Ping_generated.h"
+#include "Pong_bfbs_generated.h"
 #include "Pong_generated.h"
 
 #include <flatbuffers/flatbuffers.h>
@@ -19,17 +22,12 @@
 
 namespace {
 
-/// Builds the schema description for a generated type. The embedded binary schema lets the host verify every
-/// payload against the exact schema that produced it, so a payload from a different layout is rejected before
-/// any extension sees it.
-template <typename T>
-ebe_schema_info schemaInfo(const char* name, std::uint32_t version, const char* fileIdentifier) {
+/// Builds the schema description for a generated type.
+ebe_schema_info schemaInfo(const char* name, const uint8_t* binarySchema, std::uint64_t binarySchemaSize) {
     ebe_schema_info info{};
-    info.name            = name;
-    info.version         = version;
-    info.file_identifier = fileIdentifier;
-    info.bfbs            = T::BinarySchema::data();
-    info.bfbs_size       = T::BinarySchema::size();
+    info.name               = name;
+    info.binary_schema      = binarySchema;
+    info.binary_schema_size = binarySchemaSize;
     return info;
 }
 
@@ -109,9 +107,15 @@ int main() {
     ebe_schema_id pingSchema = 0;
     ebe_schema_id pongSchema = 0;
     ebe_schema_id doneSchema = 0;
-    const auto    pingInfo   = schemaInfo<ebe::demo::Ping>("Ping", 1, "PING");
-    const auto    pongInfo   = schemaInfo<ebe::demo::Pong>("Pong", 1, "PONG");
-    const auto    doneInfo   = schemaInfo<ebe::demo::Done>("Done", 1, "DONE");
+    const auto    pingInfo   = schemaInfo("Ping",
+                                          ebe::demo::PingBinarySchema::data(),
+                                          ebe::demo::PingBinarySchema::size());
+    const auto    pongInfo   = schemaInfo("Pong",
+                                          ebe::demo::PongBinarySchema::data(),
+                                          ebe::demo::PongBinarySchema::size());
+    const auto    doneInfo   = schemaInfo("Done",
+                                          ebe::demo::DoneBinarySchema::data(),
+                                          ebe::demo::DoneBinarySchema::size());
     if (ebe_register_schema(bus, &pingInfo, &pingSchema) != EBE_STATUS_OK
         or ebe_register_schema(bus, &pongInfo, &pongSchema) != EBE_STATUS_OK
         or ebe_register_schema(bus, &doneInfo, &doneSchema) != EBE_STATUS_OK) {

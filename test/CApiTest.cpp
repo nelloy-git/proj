@@ -1,6 +1,8 @@
 #include "ebe_c_api.h"
 
+#include "Ping_bfbs_generated.h"
 #include "Ping_generated.h"
+#include "Pong_bfbs_generated.h"
 #include "Pong_generated.h"
 
 #include <flatbuffers/flatbuffers.h>
@@ -23,7 +25,7 @@ ebe_result EBE_CALL onPing(void* user, ebe_event_id event, ebe_buffer payload) {
     sink->lastEvent = event;
 
     flatbuffers::Verifier verifier(payload.data, static_cast<std::size_t>(payload.size));
-    if (not verifier.VerifyBuffer<ebe::test::Ping>(nullptr)) {
+    if (not verifier.VerifyBuffer<ebe::test::Ping>("PING")) {
         return 99;  // Outside the EBE_RESULT_* range: the host must count it as rejected.
     }
 
@@ -47,16 +49,21 @@ ebe_buffer asBuffer(const flatbuffers::DetachedBuffer& buffer) {
     return ebe_buffer{buffer.data(), static_cast<std::uint64_t>(buffer.size())};
 }
 
-/// Builds the schema description for a generated type, including its embedded binary schema.
-template <typename T>
-ebe_schema_info schemaInfo(const char* name, std::uint32_t version, const char* fileIdentifier) {
+/// Builds the schema description for a generated type.
+ebe_schema_info schemaInfo(const char* name, const uint8_t* binarySchema, std::uint64_t binarySchemaSize) {
     ebe_schema_info info{};
-    info.name            = name;
-    info.version         = version;
-    info.file_identifier = fileIdentifier;
-    info.bfbs            = T::BinarySchema::data();
-    info.bfbs_size       = T::BinarySchema::size();
+    info.name               = name;
+    info.binary_schema      = binarySchema;
+    info.binary_schema_size = binarySchemaSize;
     return info;
+}
+
+ebe_schema_info makePingInfo(const char* name = "Ping") {
+    return schemaInfo(name, ebe::test::PingBinarySchema::data(), ebe::test::PingBinarySchema::size());
+}
+
+ebe_schema_info makePongInfo(const char* name = "Pong") {
+    return schemaInfo(name, ebe::test::PongBinarySchema::data(), ebe::test::PongBinarySchema::size());
 }
 
 /// Owns a bus for the duration of a test.
@@ -86,7 +93,7 @@ struct Fixture {
     ebe_event_id  event{0};
 
     Fixture() {
-        const auto info = schemaInfo<ebe::test::Ping>("Ping", 1, "PING");
+        const auto info = makePingInfo();
         EXPECT_EQ(ebe_register_schema(bus.get(), &info, &schema), EBE_STATUS_OK);
         EXPECT_EQ(ebe_register_event(bus.get(), "Ping", schema, &event), EBE_STATUS_OK);
     }
@@ -115,7 +122,7 @@ TEST(CApi, RejectsNullArguments) {
     uint64_t              count   = 0;
 
     EXPECT_EQ(ebe_register_event_name(nullptr, "Ping", &name), EBE_STATUS_INVALID_ARGUMENT);
-    const auto pingInfo = schemaInfo<ebe::test::Ping>("Ping", 1, "PING");
+    const auto pingInfo = makePingInfo();
     EXPECT_EQ(ebe_register_schema(nullptr, &pingInfo, &schema), EBE_STATUS_INVALID_ARGUMENT);
     EXPECT_EQ(ebe_register_event(nullptr, "Ping", EBE_SCHEMA_NONE, &event), EBE_STATUS_INVALID_ARGUMENT);
     EXPECT_EQ(ebe_register_subscriber(nullptr, &onPing, nullptr, &subscriber), EBE_STATUS_INVALID_ARGUMENT);
@@ -138,7 +145,7 @@ TEST(CApi, RegistersSchemaAndEvent) {
     ASSERT_NE(bus.get(), nullptr);
 
     ebe_schema_id schema = 0;
-    const auto    info   = schemaInfo<ebe::test::Ping>("Ping", 1, "PING");
+    const auto    info   = makePingInfo();
     ASSERT_EQ(ebe_register_schema(bus.get(), &info, &schema), EBE_STATUS_OK);
     EXPECT_NE(schema, 0u);
 
@@ -153,7 +160,8 @@ TEST(CApi, RegistersSchemaAndEvent) {
     ebe_event_descriptor descriptor{};
     ASSERT_EQ(ebe_describe_event(bus.get(), event, &descriptor), EBE_STATUS_OK);
     EXPECT_EQ(descriptor.id, event);
-    EXPECT_EQ(descriptor.schema, schema);
+    // Events no longer carry a schema: schema validation was removed from the bus.
+    EXPECT_EQ(descriptor.schema, EBE_SCHEMA_NONE);
 
     ebe_event_id found = 0;
     ASSERT_EQ(ebe_find_event(bus.get(), "Ping", &found), EBE_STATUS_OK);
@@ -171,13 +179,14 @@ TEST(CApi, RegistersEventWithSchemaInOneCall) {
     ASSERT_NE(bus.get(), nullptr);
 
     ebe_event_id event = 0;
-    const auto   info  = schemaInfo<ebe::test::Ping>("Ping", 1, "PING");
+    const auto   info  = makePingInfo();
     ASSERT_EQ(ebe_register_event_with_schema(bus.get(), "Ping", &info, &event), EBE_STATUS_OK);
     EXPECT_NE(event, 0u);
 
     ebe_event_descriptor descriptor{};
     ASSERT_EQ(ebe_describe_event(bus.get(), event, &descriptor), EBE_STATUS_OK);
-    EXPECT_NE(descriptor.schema, EBE_SCHEMA_NONE);
+    // Events no longer carry a schema: schema validation was removed from the bus.
+    EXPECT_EQ(descriptor.schema, EBE_SCHEMA_NONE);
 }
 
 TEST(CApi, RejectsDuplicateEvent) {
@@ -208,11 +217,15 @@ TEST(CApi, RejectsDuplicateSchema) {
     ASSERT_NE(bus.get(), nullptr);
 
     ebe_schema_id schema = 0;
-    const auto    info   = schemaInfo<ebe::test::Ping>("Ping", 1, "PING");
+    const auto    info   = makePingInfo();
     ASSERT_EQ(ebe_register_schema(bus.get(), &info, &schema), EBE_STATUS_OK);
 
     ebe_schema_id duplicate = 0;
     EXPECT_EQ(ebe_register_schema(bus.get(), &info, &duplicate), EBE_STATUS_ALREADY_EXISTS);
+
+    ebe_schema_id found = 0;
+    ASSERT_EQ(ebe_find_schema(bus.get(), "Ping", &found), EBE_STATUS_OK);
+    EXPECT_EQ(found, schema);
 
     uint64_t count = 0;
     ASSERT_EQ(ebe_schema_count(bus.get(), &count), EBE_STATUS_OK);
@@ -223,7 +236,7 @@ TEST(CApi, ReusesRegisteredSchemaForAnotherEvent) {
     BusHandle bus;
     ASSERT_NE(bus.get(), nullptr);
 
-    const auto info = schemaInfo<ebe::test::Ping>("Ping", 1, "PING");
+    const auto info = makePingInfo();
 
     ebe_event_id ping = 0;
     ASSERT_EQ(ebe_register_event_with_schema(bus.get(), "Ping", &info, &ping), EBE_STATUS_OK);
@@ -346,13 +359,15 @@ TEST(CApi, CountsRejectedPayloads) {
     const auto          buffer = makePong(1);
     ebe_dispatch_report published{};
     ASSERT_EQ(ebe_publish(fixture.bus.get(), fixture.event, asBuffer(buffer), &published), EBE_STATUS_OK);
-    EXPECT_EQ(published.rejected, 1u);
-    EXPECT_EQ(published.queued, 0u);
+    // The bus no longer validates payloads against a schema, so the Pong payload is queued. The subscriber
+    // rejects it when it runs.
+    EXPECT_EQ(published.rejected, 0u);
+    EXPECT_EQ(published.queued, 1u);
 
     ebe_dispatch_report dispatched{};
     ASSERT_EQ(ebe_execute_all(fixture.bus.get(), &dispatched), EBE_STATUS_OK);
     EXPECT_EQ(dispatched.completed, 0u);
-    EXPECT_EQ(dispatched.rejected, 0u);
+    EXPECT_EQ(dispatched.rejected, 1u);
     EXPECT_TRUE(sink.values.empty());
 }
 
@@ -423,43 +438,67 @@ TEST(CApi, UnregistersEventAndSubscriber) {
     EXPECT_EQ(ebe_unregister_subscriber(fixture.bus.get(), subscriber), EBE_STATUS_UNKNOWN_SUBSCRIBER);
 }
 
-TEST(CApi, RejectsInvalidBinarySchema) {
+TEST(CApi, AllowsDifferentSchemaNames) {
     BusHandle bus;
     ASSERT_NE(bus.get(), nullptr);
 
-    ebe_schema_info info{};
-    info.name            = "Ping";
-    info.version         = 1;
-    info.file_identifier = "PING";
-    const std::uint8_t garbage[8] = {};
-    info.bfbs                     = garbage;
-    info.bfbs_size                = sizeof(garbage);
-
-    ebe_schema_id schema = 0;
-    EXPECT_EQ(ebe_register_schema(bus.get(), &info, &schema), EBE_STATUS_INVALID_ARGUMENT);
-
-    uint64_t count = 0;
-    ASSERT_EQ(ebe_schema_count(bus.get(), &count), EBE_STATUS_OK);
-    EXPECT_EQ(count, 0u);
-}
-
-TEST(CApi, RejectsConflictingBinarySchemaForReusedSchema) {
-    BusHandle bus;
-    ASSERT_NE(bus.get(), nullptr);
-
-    // Same (name, version, file identifier) but a different layout: the second registration must not silently
-    // reuse the first schema.
-    const auto pingInfo = schemaInfo<ebe::test::Ping>("Ping", 1, "PING");
-    const auto pongInfo = schemaInfo<ebe::test::Pong>("Ping", 1, "PING");
+    // (module, name) is the key: different names are distinct schemas.
+    const auto pingInfo = makePingInfo();
+    const auto pongInfo = makePongInfo();
 
     ebe_event_id ping = 0;
     ASSERT_EQ(ebe_register_event_with_schema(bus.get(), "Ping", &pingInfo, &ping), EBE_STATUS_OK);
 
     ebe_event_id pong = 0;
-    EXPECT_EQ(ebe_register_event_with_schema(bus.get(), "Pong", &pongInfo, &pong), EBE_STATUS_ALREADY_EXISTS);
+    EXPECT_EQ(ebe_register_event_with_schema(bus.get(), "Pong", &pongInfo, &pong), EBE_STATUS_OK);
+
+    uint64_t count = 0;
+    ASSERT_EQ(ebe_schema_count(bus.get(), &count), EBE_STATUS_OK);
+    EXPECT_EQ(count, 2u);
 }
 
-TEST(CApi, RejectsPayloadThatFailsSchemaVerification) {
+TEST(CApi, ComparesSchemasByContent) {
+    BusHandle bus;
+    ASSERT_NE(bus.get(), nullptr);
+
+    const auto pingInfo  = makePingInfo();
+    const auto aliasInfo = makePingInfo("PingAlias");
+    const auto pongInfo  = makePongInfo();
+
+    ebe_schema_id ping = 0;
+    ASSERT_EQ(ebe_register_schema(bus.get(), &pingInfo, &ping), EBE_STATUS_OK);
+
+    ebe_schema_id pingAlias = 0;
+    ASSERT_EQ(ebe_register_schema(bus.get(), &aliasInfo, &pingAlias), EBE_STATUS_OK);
+    EXPECT_NE(pingAlias, ping);
+
+    ebe_schema_id pong = 0;
+    ASSERT_EQ(ebe_register_schema(bus.get(), &pongInfo, &pong), EBE_STATUS_OK);
+
+    uint32_t equal = 0;
+    ASSERT_EQ(ebe_schemas_equal(bus.get(), ping, pingAlias, &equal), EBE_STATUS_OK);
+    EXPECT_EQ(equal, 1u);
+
+    ASSERT_EQ(ebe_schemas_equal(bus.get(), ping, pong, &equal), EBE_STATUS_OK);
+    EXPECT_EQ(equal, 0u);
+
+    EXPECT_EQ(ebe_schemas_equal(bus.get(), ping, 42, &equal), EBE_STATUS_UNKNOWN_SCHEMA);
+
+    uint64_t fingerprint = 0;
+    ASSERT_EQ(ebe_schema_fingerprint(bus.get(), ping, &fingerprint), EBE_STATUS_OK);
+
+    ebe_schema_id found = 0;
+    ASSERT_EQ(ebe_find_schema_by_fingerprint(bus.get(), fingerprint, &found), EBE_STATUS_OK);
+
+    // ping and pingAlias share the same content, so either handle may be returned.
+    uint32_t foundEqual = 0;
+    ASSERT_EQ(ebe_schemas_equal(bus.get(), found, ping, &foundEqual), EBE_STATUS_OK);
+    EXPECT_EQ(foundEqual, 1u);
+
+    EXPECT_EQ(ebe_schema_fingerprint(bus.get(), 42, &fingerprint), EBE_STATUS_UNKNOWN_SCHEMA);
+}
+
+TEST(CApi, SubscriberRejectsCorruptPayload) {
     Fixture  fixture;
     PingSink sink;
 
@@ -467,8 +506,8 @@ TEST(CApi, RejectsPayloadThatFailsSchemaVerification) {
     ASSERT_EQ(ebe_register_subscriber(fixture.bus.get(), &onPing, &sink, &subscriber), EBE_STATUS_OK);
     ASSERT_EQ(ebe_subscribe(fixture.bus.get(), fixture.event, subscriber), EBE_STATUS_OK);
 
-    // Correct file identifier, root offset far beyond the buffer: the identifier check passes, the
-    // binary-schema verification fails.
+    // Correct file identifier, root offset far beyond the buffer. The bus no longer validates the payload, so
+    // it is queued; the subscriber rejects it when it runs.
     std::vector<std::uint8_t> corrupt(8, 0);
     corrupt[0] = 0xFF;
     corrupt[1] = 0xFF;
@@ -482,13 +521,13 @@ TEST(CApi, RejectsPayloadThatFailsSchemaVerification) {
                           ebe_buffer{corrupt.data(), static_cast<std::uint64_t>(corrupt.size())},
                           &published),
               EBE_STATUS_OK);
-    EXPECT_EQ(published.queued, 0u);
-    EXPECT_EQ(published.rejected, 1u);
+    EXPECT_EQ(published.queued, 1u);
+    EXPECT_EQ(published.rejected, 0u);
 
     ebe_dispatch_report dispatched{};
     ASSERT_EQ(ebe_execute_all(fixture.bus.get(), &dispatched), EBE_STATUS_OK);
     EXPECT_EQ(dispatched.completed, 0u);
-    EXPECT_EQ(dispatched.rejected, 0u);
+    EXPECT_EQ(dispatched.rejected, 1u);
     EXPECT_TRUE(sink.values.empty());
 }
 
@@ -557,7 +596,7 @@ TEST(CApi, RejectsInvalidMessageArguments) {
     EXPECT_EQ(ebe_publish_message(nullptr, 1, nullptr, &report), EBE_STATUS_INVALID_ARGUMENT);
 }
 
-TEST(CApi, RejectsMessageThatFailsSchemaVerification) {
+TEST(CApi, SubscriberRejectsCorruptMessage) {
     Fixture  fixture;
     PingSink sink;
 
@@ -577,8 +616,14 @@ TEST(CApi, RejectsMessageThatFailsSchemaVerification) {
 
     ebe_dispatch_report published{};
     ASSERT_EQ(ebe_publish_message(fixture.bus.get(), fixture.event, message, &published), EBE_STATUS_OK);
-    EXPECT_EQ(published.queued, 0u);
-    EXPECT_EQ(published.rejected, 1u);
+    // The bus no longer validates the payload, so the message is queued; the subscriber rejects it when it runs.
+    EXPECT_EQ(published.queued, 1u);
+    EXPECT_EQ(published.rejected, 0u);
+
+    ebe_dispatch_report dispatched{};
+    ASSERT_EQ(ebe_execute_all(fixture.bus.get(), &dispatched), EBE_STATUS_OK);
+    EXPECT_EQ(dispatched.completed, 0u);
+    EXPECT_EQ(dispatched.rejected, 1u);
 
     ASSERT_EQ(ebe_message_release(message), EBE_STATUS_OK);
 }

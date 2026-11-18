@@ -5,13 +5,11 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
-#include <cstring>
 #include <limits>
 #include <memory>
 #include <mutex>
 #include <new>
-#include <optional>
-#include <string_view>
+#include <span>
 #include <utility>
 #include <vector>
 
@@ -57,11 +55,6 @@ bool validName(const char* name) noexcept {
     return name != nullptr and name[0] != '\0';
 }
 
-/// A FlatBuffers file identifier is optional, but when present it must be exactly four characters.
-bool validFileIdentifier(const char* identifier) noexcept {
-    return identifier == nullptr or std::strlen(identifier) == 4;
-}
-
 }  // namespace
 
 /// Recycles message buffers so a steady publish rate does not allocate on every message.
@@ -85,23 +78,8 @@ struct ebe_bus {
 /// Reference-counted, immutable payload buffer exposed to extensions as an opaque handle.
 struct ebe_message {
     std::shared_ptr<const std::vector<std::uint8_t>> bytes;
-    std::atomic<std::uint32_t>                      refs{1};
+    std::atomic<std::uint32_t>                       refs{1};
 };
-
-namespace {
-
-/// True when `bfbs` is absent or is a structurally valid binary schema.
-bool validBfbs(const std::uint8_t* bfbs, std::uint64_t bfbsSize) noexcept {
-    if (bfbs == nullptr or bfbsSize == 0) {
-        return true;
-    }
-    if (bfbsSize > std::numeric_limits<std::size_t>::max()) {
-        return false;
-    }
-    return ebe::impl::isValidBinarySchema(bfbs, static_cast<std::size_t>(bfbsSize));
-}
-
-}  // namespace
 
 extern "C" {
 
@@ -123,19 +101,17 @@ void EBE_CALL ebe_bus_destroy(ebe_bus* bus) {
 
 // --- event names -----------------------------------------------------------------------------
 
-ebe_status EBE_CALL ebe_register_event_name(ebe_bus*           bus,
-                                            const char*        name,
-                                            ebe_event_name_id* out_name) {
+ebe_status EBE_CALL ebe_register_event_name(ebe_bus* bus, const char* name, ebe_event_name_id* out_name) {
     if (bus == nullptr or not validName(name) or out_name == nullptr) {
         return EBE_STATUS_INVALID_ARGUMENT;
     }
 
     return guard([&] {
-        if (bus->bus.findEventName(name).has_value()) {
+        if (bus->bus.findString(name).has_value()) {
             return EBE_STATUS_ALREADY_EXISTS;
         }
 
-        const auto id = bus->bus.registerEventName(name);
+        const auto id = bus->bus.internString(name);
         if (not id.has_value()) {
             return EBE_STATUS_INTERNAL;
         }
@@ -150,22 +126,19 @@ ebe_status EBE_CALL ebe_unregister_event_name(ebe_bus* bus, ebe_event_name_id na
     }
 
     return guard([&] {
-        if (not bus->bus.unregisterEventName(ebe::EventNameId{name})) {
-            return EBE_STATUS_UNKNOWN_NAME;
-        }
-        return EBE_STATUS_OK;
+        // Strings are append-only: an interned event name cannot be released.
+        static_cast<void>(name);
+        return EBE_STATUS_UNKNOWN_NAME;
     });
 }
 
-ebe_status EBE_CALL ebe_find_event_name(ebe_bus*           bus,
-                                        const char*        name,
-                                        ebe_event_name_id* out_name) {
+ebe_status EBE_CALL ebe_find_event_name(ebe_bus* bus, const char* name, ebe_event_name_id* out_name) {
     if (bus == nullptr or not validName(name) or out_name == nullptr) {
         return EBE_STATUS_INVALID_ARGUMENT;
     }
 
     return guard([&] {
-        const auto id = bus->bus.findEventName(name);
+        const auto id = bus->bus.findString(name);
         if (not id.has_value()) {
             return EBE_STATUS_UNKNOWN_NAME;
         }
@@ -180,7 +153,7 @@ ebe_status EBE_CALL ebe_event_name_count(ebe_bus* bus, uint64_t* out_count) {
     }
 
     return guard([&] {
-        *out_count = bus->bus.eventNameCount();
+        *out_count = bus->bus.stringCount();
         return EBE_STATUS_OK;
     });
 }
@@ -188,27 +161,27 @@ ebe_status EBE_CALL ebe_event_name_count(ebe_bus* bus, uint64_t* out_count) {
 // --- schemas ---------------------------------------------------------------------------------
 
 ebe_status EBE_CALL ebe_register_schema(ebe_bus* bus, const ebe_schema_info* info, ebe_schema_id* out_schema) {
-    if (bus == nullptr or info == nullptr or not validName(info->name) or out_schema == nullptr
-        or not validFileIdentifier(info->file_identifier)) {
+    if (bus == nullptr or info == nullptr or not validName(info->name) or out_schema == nullptr or
+        info->binary_schema == nullptr or info->binary_schema_size == 0) {
         return EBE_STATUS_INVALID_ARGUMENT;
     }
 
     return guard([&] {
-        if (not validBfbs(info->bfbs, info->bfbs_size)) {
-            return EBE_STATUS_INVALID_ARGUMENT;
+        const auto nameId = bus->bus.internString(info->name);
+        if (not nameId.has_value()) {
+            return EBE_STATUS_INTERNAL;
         }
-        if (bus->bus.findSchema(info->name, info->version).has_value()) {
+
+        if (bus->bus.findSchema(bus->bus.defaultModule(), *nameId).has_value()) {
             return EBE_STATUS_ALREADY_EXISTS;
         }
 
         const auto id = bus->bus.registerSchema(
-            info->name,
-            info->version,
-            info->file_identifier == nullptr ? std::string_view{} : info->file_identifier,
-            info->bfbs,
-            static_cast<std::size_t>(info->bfbs_size));
+            bus->bus.defaultModule(),
+            *nameId,
+            std::span<const std::uint8_t>{info->binary_schema, static_cast<std::size_t>(info->binary_schema_size)});
         if (not id.has_value()) {
-            return EBE_STATUS_INTERNAL;
+            return EBE_STATUS_INVALID_ARGUMENT;
         }
         *out_schema = id->value;
         return EBE_STATUS_OK;
@@ -228,16 +201,18 @@ ebe_status EBE_CALL ebe_unregister_schema(ebe_bus* bus, ebe_schema_id schema) {
     });
 }
 
-ebe_status EBE_CALL ebe_find_schema(ebe_bus*       bus,
-                                    const char*    name,
-                                    uint32_t       version,
-                                    ebe_schema_id* out_schema) {
+ebe_status EBE_CALL ebe_find_schema(ebe_bus* bus, const char* name, ebe_schema_id* out_schema) {
     if (bus == nullptr or not validName(name) or out_schema == nullptr) {
         return EBE_STATUS_INVALID_ARGUMENT;
     }
 
     return guard([&] {
-        const auto id = bus->bus.findSchema(name, version);
+        const auto nameId = bus->bus.findString(name);
+        if (not nameId.has_value()) {
+            return EBE_STATUS_UNKNOWN_SCHEMA;
+        }
+
+        const auto id = bus->bus.findSchema(bus->bus.defaultModule(), *nameId);
         if (not id.has_value()) {
             return EBE_STATUS_UNKNOWN_SCHEMA;
         }
@@ -257,31 +232,80 @@ ebe_status EBE_CALL ebe_schema_count(ebe_bus* bus, uint64_t* out_count) {
     });
 }
 
+ebe_status EBE_CALL ebe_find_schema_by_fingerprint(ebe_bus*       bus,
+                                                   uint64_t       fingerprint,
+                                                   ebe_schema_id* out_schema) {
+    if (bus == nullptr or out_schema == nullptr) {
+        return EBE_STATUS_INVALID_ARGUMENT;
+    }
+
+    return guard([&] {
+        const auto id = bus->bus.findSchemaByFingerprint(fingerprint);
+        if (not id.has_value()) {
+            return EBE_STATUS_UNKNOWN_SCHEMA;
+        }
+        *out_schema = id->value;
+        return EBE_STATUS_OK;
+    });
+}
+
+ebe_status EBE_CALL ebe_schema_fingerprint(ebe_bus* bus, ebe_schema_id schema, uint64_t* out_fingerprint) {
+    if (bus == nullptr or out_fingerprint == nullptr) {
+        return EBE_STATUS_INVALID_ARGUMENT;
+    }
+
+    return guard([&] {
+        const auto fingerprint = bus->bus.schemaFingerprint(ebe::SchemaId{schema});
+        if (not fingerprint.has_value()) {
+            return EBE_STATUS_UNKNOWN_SCHEMA;
+        }
+        *out_fingerprint = *fingerprint;
+        return EBE_STATUS_OK;
+    });
+}
+
+ebe_status EBE_CALL ebe_schemas_equal(ebe_bus*      bus,
+                                      ebe_schema_id lhs,
+                                      ebe_schema_id rhs,
+                                      uint32_t*     out_equal) {
+    if (bus == nullptr or out_equal == nullptr) {
+        return EBE_STATUS_INVALID_ARGUMENT;
+    }
+
+    return guard([&] {
+        const auto equal = bus->bus.schemasEqual(ebe::SchemaId{lhs}, ebe::SchemaId{rhs});
+        if (not equal.has_value()) {
+            return EBE_STATUS_UNKNOWN_SCHEMA;
+        }
+        *out_equal = *equal ? 1u : 0u;
+        return EBE_STATUS_OK;
+    });
+}
+
 // --- events ----------------------------------------------------------------------------------
 
-ebe_status EBE_CALL ebe_register_event(ebe_bus*      bus,
-                                       const char*   name,
-                                       ebe_schema_id schema,
-                                       ebe_event_id* out_event) {
+ebe_status EBE_CALL ebe_register_event(ebe_bus* bus, const char* name, ebe_schema_id schema, ebe_event_id* out_event) {
     if (bus == nullptr or not validName(name) or out_event == nullptr) {
         return EBE_STATUS_INVALID_ARGUMENT;
     }
 
     return guard([&] {
-        if (bus->bus.findEvent(name).has_value()) {
+        // Strings are registered separately from entities: intern the event name first, then register the
+        // event under the reserved default module.
+        const auto stringId = bus->bus.internString(name);
+        if (not stringId.has_value()) {
+            return EBE_STATUS_INTERNAL;
+        }
+
+        if (bus->bus.findEvent(bus->bus.defaultModule(), *stringId, bus->bus.defaultInternalId()).has_value()) {
             return EBE_STATUS_ALREADY_EXISTS;
         }
 
-        std::optional<ebe::EventId> id;
-        if (schema == EBE_SCHEMA_NONE) {
-            id = bus->bus.registerEvent(name);
-        } else {
-            if (not bus->bus.describeSchema(ebe::SchemaId{schema}).has_value()) {
-                return EBE_STATUS_UNKNOWN_SCHEMA;
-            }
-            id = bus->bus.registerEvent(name, ebe::SchemaId{schema});
+        if (schema != EBE_SCHEMA_NONE and not bus->bus.containsSchema(ebe::SchemaId{schema})) {
+            return EBE_STATUS_UNKNOWN_SCHEMA;
         }
 
+        const auto id = bus->bus.registerEvent(bus->bus.defaultModule(), *stringId, bus->bus.defaultInternalId());
         if (not id.has_value()) {
             return EBE_STATUS_INTERNAL;
         }
@@ -294,49 +318,41 @@ ebe_status EBE_CALL ebe_register_event_with_schema(ebe_bus*               bus,
                                                    const char*            name,
                                                    const ebe_schema_info* info,
                                                    ebe_event_id*          out_event) {
-    if (bus == nullptr or not validName(name) or info == nullptr or not validName(info->name)
-        or out_event == nullptr or not validFileIdentifier(info->file_identifier)) {
+    if (bus == nullptr or not validName(name) or info == nullptr or not validName(info->name) or
+        out_event == nullptr or info->binary_schema == nullptr or info->binary_schema_size == 0) {
         return EBE_STATUS_INVALID_ARGUMENT;
     }
 
     return guard([&] {
-        if (not validBfbs(info->bfbs, info->bfbs_size)) {
-            return EBE_STATUS_INVALID_ARGUMENT;
+        // Strings are registered separately from entities: intern the event name first, then register the
+        // event under the reserved default module.
+        const auto stringId = bus->bus.internString(name);
+        if (not stringId.has_value()) {
+            return EBE_STATUS_INTERNAL;
         }
-        if (bus->bus.findEvent(name).has_value()) {
+
+        if (bus->bus.findEvent(bus->bus.defaultModule(), *stringId, bus->bus.defaultInternalId()).has_value()) {
             return EBE_STATUS_ALREADY_EXISTS;
         }
 
-        const std::string_view identifier = info->file_identifier == nullptr ? std::string_view{} : info->file_identifier;
+        // An already registered (module, name) schema is reused; otherwise it is registered now.
+        const auto schemaNameId = bus->bus.internString(info->name);
+        if (not schemaNameId.has_value()) {
+            return EBE_STATUS_INTERNAL;
+        }
 
-        // An already registered schema is reused, but only when it carries the same file identifier and the same
-        // binary schema: two callers that disagree about the layout behind one (name, version) must not be
-        // silently merged.
-        const auto existingSchema = bus->bus.findSchema(info->name, info->version);
-        if (existingSchema.has_value()) {
-            const auto descriptor = bus->bus.describeSchema(*existingSchema);
-            if (not descriptor.has_value() or descriptor->fileIdentifier != identifier) {
-                return EBE_STATUS_ALREADY_EXISTS;
-            }
-            if (info->bfbs != nullptr and info->bfbs_size != 0) {
-                const auto* existingBinary = bus->bus.binarySchemaOf(*existingSchema);
-                if (existingBinary != nullptr
-                    and (existingBinary->bytes.size() != info->bfbs_size
-                         or std::memcmp(existingBinary->bytes.data(),
-                                        info->bfbs,
-                                        static_cast<std::size_t>(info->bfbs_size))
-                                != 0)) {
-                    return EBE_STATUS_ALREADY_EXISTS;
-                }
+        if (not bus->bus.findSchema(bus->bus.defaultModule(), *schemaNameId).has_value()) {
+            const auto schema = bus->bus.registerSchema(
+                bus->bus.defaultModule(),
+                *schemaNameId,
+                std::span<const std::uint8_t>{info->binary_schema,
+                                              static_cast<std::size_t>(info->binary_schema_size)});
+            if (not schema.has_value()) {
+                return EBE_STATUS_INVALID_ARGUMENT;
             }
         }
 
-        const auto id = bus->bus.registerEvent(name,
-                                               info->name,
-                                               info->version,
-                                               identifier,
-                                               info->bfbs,
-                                               static_cast<std::size_t>(info->bfbs_size));
+        const auto id = bus->bus.registerEvent(bus->bus.defaultModule(), *stringId, bus->bus.defaultInternalId());
         if (not id.has_value()) {
             return EBE_STATUS_INTERNAL;
         }
@@ -359,15 +375,18 @@ ebe_status EBE_CALL ebe_unregister_event(ebe_bus* bus, ebe_event_id event) {
     });
 }
 
-ebe_status EBE_CALL ebe_find_event(ebe_bus*      bus,
-                                   const char*   name,
-                                   ebe_event_id* out_event) {
+ebe_status EBE_CALL ebe_find_event(ebe_bus* bus, const char* name, ebe_event_id* out_event) {
     if (bus == nullptr or not validName(name) or out_event == nullptr) {
         return EBE_STATUS_INVALID_ARGUMENT;
     }
 
     return guard([&] {
-        const auto id = bus->bus.findEvent(name);
+        const auto stringId = bus->bus.findString(name);
+        if (not stringId.has_value()) {
+            return EBE_STATUS_UNKNOWN_EVENT;
+        }
+
+        const auto id = bus->bus.findEvent(bus->bus.defaultModule(), *stringId, bus->bus.defaultInternalId());
         if (not id.has_value()) {
             return EBE_STATUS_UNKNOWN_EVENT;
         }
@@ -376,9 +395,7 @@ ebe_status EBE_CALL ebe_find_event(ebe_bus*      bus,
     });
 }
 
-ebe_status EBE_CALL ebe_describe_event(ebe_bus*              bus,
-                                       ebe_event_id          event,
-                                       ebe_event_descriptor* out_descriptor) {
+ebe_status EBE_CALL ebe_describe_event(ebe_bus* bus, ebe_event_id event, ebe_event_descriptor* out_descriptor) {
     if (bus == nullptr or out_descriptor == nullptr) {
         return EBE_STATUS_INVALID_ARGUMENT;
     }
@@ -492,9 +509,7 @@ ebe_status EBE_CALL ebe_unsubscribe(ebe_bus* bus, ebe_event_id event, ebe_subscr
     });
 }
 
-ebe_status EBE_CALL ebe_has_subscriber(ebe_bus*          bus,
-                                       ebe_subscriber_id subscriber,
-                                       uint32_t*         out_present) {
+ebe_status EBE_CALL ebe_has_subscriber(ebe_bus* bus, ebe_subscriber_id subscriber, uint32_t* out_present) {
     if (bus == nullptr or out_present == nullptr) {
         return EBE_STATUS_INVALID_ARGUMENT;
     }
@@ -551,8 +566,7 @@ ebe_status EBE_CALL ebe_message_create(ebe_bus*            bus,
 
         auto message   = std::make_unique<ebe_message>();
         message->bytes = std::shared_ptr<const std::vector<std::uint8_t>>(
-            buffer.get(),
-            [pool, buffer](const std::vector<std::uint8_t>*) {
+            buffer.get(), [pool, buffer](const std::vector<std::uint8_t>*) {
                 // Oversized buffers are not worth caching: they would pin memory for the lifetime of the pool.
                 if (buffer->capacity() > pool->maxBufferCapacity) {
                     return;
@@ -595,10 +609,7 @@ std::uint64_t EBE_CALL ebe_message_size(const ebe_message* message) {
 
 // --- delivery --------------------------------------------------------------------------------
 
-ebe_status EBE_CALL ebe_publish(ebe_bus*             bus,
-                                ebe_event_id         event,
-                                ebe_buffer           payload,
-                                ebe_dispatch_report* out_report) {
+ebe_status EBE_CALL ebe_publish(ebe_bus* bus, ebe_event_id event, ebe_buffer payload, ebe_dispatch_report* out_report) {
     if (bus == nullptr or out_report == nullptr) {
         return EBE_STATUS_INVALID_ARGUMENT;
     }

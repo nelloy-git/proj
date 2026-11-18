@@ -1,48 +1,51 @@
 #pragma once
 
 #include "../Id.hpp"
-#include "TransparentStringHash.hpp"
+#include "SchemaCanonical.hpp"
 
 #include <cstddef>
 #include <cstdint>
-#include <functional>
 #include <limits>
+#include <memory>
+#include <mutex>
 #include <optional>
+#include <span>
 #include <string>
-#include <string_view>
 #include <unordered_map>
+#include <utility>
+#include <vector>
 
 namespace ebe::impl {
 
-/// Registry of schemas identified by the pair (name, version).
+/// Interns (module, schema name) pairs into dense `SchemaId`s and stores the binary schema behind each.
 ///
-/// This is a plain data structure: it performs no locking. Callers that share an instance between
-/// threads must serialise access themselves (EventRegistry does so with its own mutex).
+/// This mirrors EventRegistry: the pair is the key, the handle is the value, and a duplicate pair is
+/// rejected. The binary schema is the payload; its canonical content hash is available for comparisons.
+///
+/// The registry serialises access with its own mutex, like EventRegistry.
 class SchemaRegistry {
 public:
-    struct SchemaDescriptor {
-        std::string   name;
-        std::uint32_t version{0};
-        std::string   fileIdentifier;
+    struct Descriptor {
+        ::SchemaId                                       schemaId;
+        ::ModuleId                                       moduleId;
+        ::StringId                                       name;
+        std::shared_ptr<const std::vector<std::uint8_t>> binarySchema;
+        std::uint64_t                                    fingerprint{0};
     };
 
-    /// Registers a schema identified by the pair (name, version).
+    /// Interns the pair and stores the binary schema.
     ///
-    /// Not idempotent: an already registered (name, version) pair is rejected, even when
-    /// `fileIdentifier` matches the registered one. Callers that only need the existing handle must
-    /// use find().
+    /// Not idempotent: an already interned (module, name) pair is rejected. Callers that only need the
+    /// existing handle must use find().
     ///
-    /// @return std::nullopt if `name` is empty, the (name, version) pair is already registered, or
-    ///         the identifier space is exhausted.
-    [[nodiscard]] std::optional<SchemaId> add(std::string_view name,
-                                              std::uint32_t    version,
-                                              std::string_view fileIdentifier) {
-        if (name.empty()) {
-            return std::nullopt;
-        }
+    /// @return std::nullopt if the pair is already interned, `binarySchema` is empty or invalid, or the
+    ///         identifier space is exhausted.
+    [[nodiscard]] std::optional<::SchemaId> add(::ModuleId                    moduleId,
+                                                ::StringId                    schemaName,
+                                                std::span<const std::uint8_t> binarySchema) {
+        std::lock_guard lg{mutex_};
 
-        const auto nameIt = name2id.find(name);
-        if (nameIt != name2id.end() and nameIt->second.contains(version)) {
+        if (not schema_canonical::verify(binarySchema)) {
             return std::nullopt;
         }
 
@@ -50,84 +53,146 @@ public:
             return std::nullopt;
         }
 
-        const auto id = SchemaId{nextId++};
+        auto moduleIt = desc2id.find(moduleId);
+        if (moduleIt == desc2id.end()) {
+            moduleIt = desc2id.emplace(moduleId, Name2IdMap{}).first;
+        }
 
-        auto nameEntry = name2id.try_emplace(std::string{name});
-        nameEntry.first->second.emplace(version, id);
+        if (moduleIt->second.contains(schemaName)) {
+            return std::nullopt;
+        }
 
-        id2name.emplace(id,
-                        SchemaDescriptor{
-                            .name           = std::string{name},
-                            .version        = version,
-                            .fileIdentifier = std::string{fileIdentifier},
+        const auto canonical = schema_canonical::canonicalize(binarySchema);
+        const auto hash      = schema_canonical::fingerprint(canonical);
+        const auto id        = ::SchemaId{nextId++};
+
+        auto bytes = std::make_shared<const std::vector<std::uint8_t>>(binarySchema.begin(), binarySchema.end());
+
+        moduleIt->second.emplace(schemaName, id);
+        id2desc.emplace(id,
+                        Descriptor{
+                            .schemaId     = id,
+                            .moduleId     = moduleId,
+                            .name         = schemaName,
+                            .binarySchema = std::move(bytes),
+                            .fingerprint  = hash,
                         });
         return id;
     }
 
-    /// Removes a schema.
+    /// Releases the schema and returns its descriptor.
     ///
-    /// The registry does not track which events reference a schema, so it cannot refuse to remove one
-    /// that is still in use. Callers that need that invariant (Registry does) must check it themselves.
+    /// Ids are never reused: `nextId` keeps increasing, so a released handle stays invalid forever.
     ///
-    /// @return false if the schema is unknown.
-    [[nodiscard]] bool remove(SchemaId schema) {
-        const auto entryIt = id2name.find(schema);
-        if (entryIt == id2name.end()) {
-            return false;
+    /// @return std::nullopt if the schema is unknown.
+    [[nodiscard]] std::optional<Descriptor> release(::SchemaId schema) {
+        std::lock_guard lg{mutex_};
+
+        const auto it = id2desc.find(schema);
+        if (it == id2desc.end()) {
+            return std::nullopt;
         }
 
-        const auto& descriptor = entryIt->second;
-        const auto  nameIt     = name2id.find(descriptor.name);
-        if (nameIt != name2id.end()) {
-            nameIt->second.erase(descriptor.version);
-            if (nameIt->second.empty()) {
-                name2id.erase(nameIt);
+        auto desc = std::move(it->second);
+        id2desc.erase(it);
+
+        const auto moduleIt = desc2id.find(desc.moduleId);
+        if (moduleIt != desc2id.end()) {
+            moduleIt->second.erase(desc.name);
+            if (moduleIt->second.empty()) {
+                desc2id.erase(moduleIt);
             }
         }
 
-        id2name.erase(entryIt);
-        return true;
+        return desc;
     }
 
-    /// @return the handle of the schema registered under (name, version), or std::nullopt.
-    [[nodiscard]] std::optional<SchemaId> find(std::string_view name, std::uint32_t version) const {
-        const auto nameIt = name2id.find(name);
-        if (nameIt == name2id.end()) {
+    [[nodiscard]] std::vector<::StringId> listSchemaNames(::ModuleId moduleId) const {
+        std::lock_guard lg{mutex_};
+
+        const auto moduleIt = desc2id.find(moduleId);
+        if (moduleIt == desc2id.end()) {
+            return {};
+        }
+
+        std::vector<::StringId> list;
+        list.reserve(moduleIt->second.size());
+        for (const auto& [name, id] : moduleIt->second) {
+            static_cast<void>(id);
+            list.emplace_back(name);
+        }
+        return list;
+    }
+
+    [[nodiscard]] std::optional<::SchemaId> find(::ModuleId moduleId, ::StringId schemaName) const {
+        std::lock_guard lg{mutex_};
+
+        const auto moduleIt = desc2id.find(moduleId);
+        if (moduleIt == desc2id.end()) {
             return std::nullopt;
         }
 
-        const auto versionIt = nameIt->second.find(version);
-        if (versionIt == nameIt->second.end()) {
+        const auto nameIt = moduleIt->second.find(schemaName);
+        if (nameIt == moduleIt->second.end()) {
             return std::nullopt;
         }
-        return versionIt->second;
+        return nameIt->second;
     }
 
-    /// @return a copy of the schema descriptor, or std::nullopt if the schema is unknown.
-    [[nodiscard]] std::optional<SchemaDescriptor> describe(SchemaId schema) const {
-        const auto it = id2name.find(schema);
-        if (it == id2name.end()) {
+    [[nodiscard]] std::optional<Descriptor> describe(::SchemaId schema) const {
+        std::lock_guard lg{mutex_};
+
+        const auto it = id2desc.find(schema);
+        if (it == id2desc.end()) {
             return std::nullopt;
         }
         return it->second;
+    } 
+
+    /// Compares two schemas by canonical content.
+    ///
+    /// @return std::nullopt if either schema is unknown, otherwise whether they describe the same schema.
+    [[nodiscard]] std::optional<bool> equal(::SchemaId lhs, ::SchemaId rhs) const {
+        std::lock_guard lg{mutex_};
+
+        if (lhs == rhs) {
+            return id2desc.contains(lhs) ? std::optional<bool>{true} : std::nullopt;
+        }
+
+        const auto lhsIt = id2desc.find(lhs);
+        const auto rhsIt = id2desc.find(rhs);
+        if (lhsIt == id2desc.end() or rhsIt == id2desc.end() or lhsIt->second.binarySchema == nullptr or
+            rhsIt->second.binarySchema == nullptr) {
+            return std::nullopt;
+        }
+
+        if (lhsIt->second.fingerprint != rhsIt->second.fingerprint) {
+            return false;
+        }
+
+        return schema_canonical::canonicalize(*lhsIt->second.binarySchema) ==
+               schema_canonical::canonicalize(*rhsIt->second.binarySchema);
     }
 
-    [[nodiscard]] bool contains(SchemaId schema) const {
-        return id2name.contains(schema);
+    [[nodiscard]] bool contains(::SchemaId schema) const {
+        std::lock_guard lg{mutex_};
+        return id2desc.contains(schema);
     }
 
     [[nodiscard]] std::size_t size() const {
-        return id2name.size();
+        std::lock_guard lg{mutex_};
+        return id2desc.size();
     }
 
 private:
+    mutable std::mutex mutex_;
+    std::uint64_t      nextId{1u};
 
-    std::uint64_t nextId{1u};
+    using Name2IdMap           = std::unordered_map<::StringId, ::SchemaId>;
+    using ModuleId2SchemaIdMap = std::unordered_map<::ModuleId, Name2IdMap>;
 
-    using Version2IdMap = std::unordered_map<std::uint32_t, SchemaId>;
-    std::unordered_map<std::string, Version2IdMap, detail::TransparentStringHash, std::equal_to<>> name2id;
-
-    std::unordered_map<SchemaId, SchemaDescriptor> id2name;
+    ModuleId2SchemaIdMap                       desc2id;
+    std::unordered_map<::SchemaId, Descriptor> id2desc;
 };
 
 }  // namespace ebe::impl

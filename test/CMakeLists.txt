@@ -4,8 +4,6 @@ set(EBE_TESTS
     MpmcRingTest
     MpmcQueueTest
     CApiTest
-    RegistryTest
-    EventNameRegistryTest
     StringRegistryTest
     SchemaRegistryTest
     EventRegistryTest
@@ -31,9 +29,6 @@ foreach(test IN LISTS EBE_TESTS)
 endforeach()
 
 # Test-only FlatBuffers schemas: they exercise the payload path without leaking test types into schema/.
-# --bfbs-gen-embed embeds the binary schema so the C API tests can register it and exercise host-side
-# verification.
-set(FLATBUFFERS_FLATC_SCHEMA_EXTRA_ARGS "--bfbs-gen-embed")
 file(GLOB EBE_TEST_SCHEMAS CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/schema/*.fbs")
 build_flatbuffers("${EBE_TEST_SCHEMAS}" "" FbTestSchemas "" "${CMAKE_CURRENT_BINARY_DIR}/schema" "" "")
 
@@ -43,6 +38,14 @@ target_include_directories(ebe_test_schemas
         "${CMAKE_CURRENT_BINARY_DIR}/schema"
 )
 add_dependencies(ebe_test_schemas FbTestSchemas)
+
+# SchemaRegistryTest needs the generated `*_bfbs_generated.h` headers to register schemas by content.
+if(TARGET SchemaRegistryTest)
+    target_link_libraries(SchemaRegistryTest
+        PRIVATE
+            ebe_test_schemas
+    )
+endif()
 
 # Tests that go through the compiled library and the FlatBuffers payload path.
 # EventBusTest exercises the header-only core, so it links ebe_headers (not ebe): the core must not require

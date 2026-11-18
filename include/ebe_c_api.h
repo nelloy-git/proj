@@ -28,7 +28,7 @@ extern "C" {
 #endif
 
 /* Bumped whenever the layout or the meaning of anything below changes. */
-#define EBE_ABI_VERSION 8u
+#define EBE_ABI_VERSION 12u
 
 #if defined(_WIN32)
 #  if defined(EBE_BUILDING_LIBRARY)
@@ -121,12 +121,15 @@ EBE_API ebe_status EBE_CALL ebe_register_event_name(ebe_bus*           bus,
                                                     const char*        name,
                                                     ebe_event_name_id* out_name);
 
+/* Strings are append-only: an interned event name cannot be released. This always returns
+ * EBE_STATUS_UNKNOWN_NAME. */
 EBE_API ebe_status EBE_CALL ebe_unregister_event_name(ebe_bus* bus, ebe_event_name_id name);
 
 EBE_API ebe_status EBE_CALL ebe_find_event_name(ebe_bus*           bus,
                                                 const char*        name,
                                                 ebe_event_name_id* out_name);
 
+/* Returns the number of interned strings. Event names and module names share the same string registry. */
 EBE_API ebe_status EBE_CALL ebe_event_name_count(ebe_bus* bus, uint64_t* out_count);
 
 /* --- schemas --------------------------------------------------------------------------------- */
@@ -134,37 +137,47 @@ EBE_API ebe_status EBE_CALL ebe_event_name_count(ebe_bus* bus, uint64_t* out_cou
 /*
  * Description of a schema passed to ebe_register_schema() and ebe_register_event_with_schema().
  *
- * `bfbs`/`bfbs_size` optionally point at the binary schema produced by `flatc -b --schema` or embedded in the
- * generated header by `flatc --bfbs-gen-embed` (see <Type>BinarySchema::data()/size()). When present, the bus
- * verifies every payload published to an event bound to this schema against it, so a payload produced by a
- * different schema is rejected before any subscriber sees it. The bus copies the bytes; the caller keeps
- * ownership of `bfbs`.
- *
- * Zero-initialise the struct and fill in the fields you need: a NULL `file_identifier` and a NULL `bfbs` are
- * both valid and disable the corresponding check.
+ * `name` and `binary_schema` are required. The pair (module, name) identifies the schema; the C API uses
+ * the default module. `binary_schema` is the serialized FlatBuffers binary schema (`.bfbs`).
  */
 typedef struct ebe_schema_info {
-    const char*    name;             /* required, non-empty */
-    uint32_t       version;
-    const char*    file_identifier;  /* NULL or exactly 4 characters */
-    const uint8_t* bfbs;             /* NULL when the binary schema is unavailable */
-    uint64_t       bfbs_size;
+    const char*    name;                /* required, non-empty */
+    const uint8_t* binary_schema;       /* required, serialized .bfbs */
+    uint64_t       binary_schema_size;  /* size of binary_schema in bytes */
 } ebe_schema_info;
 
-/* Registers a schema identified by (name, version). Returns EBE_STATUS_ALREADY_EXISTS when the (name, version)
- * pair is already registered; use ebe_find_schema to look up the existing handle. Returns
- * EBE_STATUS_INVALID_ARGUMENT when `bfbs` is present but is not a valid binary schema. */
+/* Registers a schema described by `info`.
+ *
+ * Not idempotent: an already registered (module, name) pair is rejected with EBE_STATUS_ALREADY_EXISTS;
+ * use ebe_find_schema to look up the existing handle. */
 EBE_API ebe_status EBE_CALL ebe_register_schema(ebe_bus*               bus,
                                                 const ebe_schema_info* info,
                                                 ebe_schema_id*         out_schema);
 
 EBE_API ebe_status EBE_CALL ebe_unregister_schema(ebe_bus* bus, ebe_schema_id schema);
 
+/* Returns the schema registered under `name` in the default module. */
 EBE_API ebe_status EBE_CALL ebe_find_schema(ebe_bus*       bus,
                                             const char*    name,
-                                            uint32_t       version,
                                             ebe_schema_id* out_schema);
 
+/* Returns the first schema whose canonical content hash equals `fingerprint`. */
+EBE_API ebe_status EBE_CALL ebe_find_schema_by_fingerprint(ebe_bus*       bus,
+                                                           uint64_t       fingerprint,
+                                                           ebe_schema_id* out_schema);
+
+/* Writes the canonical content hash of `schema` to `out_fingerprint`. */
+EBE_API ebe_status EBE_CALL ebe_schema_fingerprint(ebe_bus*       bus,
+                                                   ebe_schema_id  schema,
+                                                   uint64_t*      out_fingerprint);
+
+/* Writes 1 to `out_equal` when both schemas describe the same content, 0 otherwise. */
+EBE_API ebe_status EBE_CALL ebe_schemas_equal(ebe_bus*      bus,
+                                              ebe_schema_id lhs,
+                                              ebe_schema_id rhs,
+                                              uint32_t*     out_equal);
+
+/* Returns the number of distinct schemas (by content), not the number of registrations. */
 EBE_API ebe_status EBE_CALL ebe_schema_count(ebe_bus* bus, uint64_t* out_count);
 
 /* --- events ---------------------------------------------------------------------------------- */
@@ -179,8 +192,8 @@ EBE_API ebe_status EBE_CALL ebe_register_event(ebe_bus*      bus,
                                                ebe_event_id* out_event);
 
 /* Registers the schema described by `info` and the event in one call.
- * An already registered schema is reused when its file identifier and binary schema match; otherwise the call
- * fails with EBE_STATUS_ALREADY_EXISTS. */
+ * An already registered schema is reused when its file identifier matches; otherwise the call fails with
+ * EBE_STATUS_ALREADY_EXISTS. */
 EBE_API ebe_status EBE_CALL ebe_register_event_with_schema(ebe_bus*               bus,
                                                            const char*            name,
                                                            const ebe_schema_info* info,

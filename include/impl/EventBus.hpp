@@ -1,10 +1,14 @@
 #pragma once
 
 #include "../detail/MpmcQueue.hpp"
-#include "BinarySchemaVerify.hpp"
+#include "EventRegistry.hpp"
+#include "ModuleRegistry.hpp"
 #include "Payload.hpp"
-#include "Registry.hpp"
+#include "SchemaRegistry.hpp"
+#include "StringRegistry.hpp"
+#include "Subscriber.hpp"
 #include "SubscriberRegistry.hpp"
+#include "SubscriberRoutes.hpp"
 
 #include <array>
 #include <cstddef>
@@ -12,19 +16,56 @@
 #include <cstring>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <optional>
+#include <span>
+#include <string>
 #include <string_view>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
 namespace ebe::impl {
 
+/// Aggregated outcome of EventBus::publish().
+struct PublishReport {
+    std::size_t queued{0};    ///< Entries appended to the queue.
+    std::size_t dropped{0};   ///< Entries lost because the queue was full.
+    std::size_t rejected{0};  ///< Entries rejected before they reached the queue.
+
+    [[nodiscard]] constexpr bool ok() const noexcept {
+        return dropped == 0 and rejected == 0;
+    }
+
+    [[nodiscard]] constexpr std::size_t total() const noexcept {
+        return queued + dropped + rejected;
+    }
+};
+
+/// Aggregated outcome of EventBus::executeAll().
+struct DispatchReport {
+    std::size_t completed{0};  ///< Subscribers that returned Result::COMPLETE.
+    std::size_t rejected{0};   ///< Subscribers that returned Result::REJECTED or disappeared.
+
+    [[nodiscard]] constexpr bool ok() const noexcept {
+        return rejected == 0;
+    }
+
+    [[nodiscard]] constexpr std::size_t total() const noexcept {
+        return completed + rejected;
+    }
+};
+
 /// Event bus: registration, routing and a bounded deferred-delivery queue.
 ///
-/// Registration is delegated to Registry, so the bus exposes the same name, schema and event API. Subscribers
-/// are registered separately and attached to events with subscribe(). publish() appends one queue entry per
-/// subscriber, which lets several worker threads call executeNext() concurrently and process different
-/// subscribers in parallel.
+/// The bus is the composition root for the individual registries. It owns the string, module, event name,
+/// schema, event, subscriber and routing registries and serialises the operations that span more than one of
+/// them with a single mutex. The registries that are safe to use on their own (StringRegistry, ModuleRegistry,
+/// SubscriberRegistry, SubscriberRoutes) keep their own locks.
+///
+/// Events are identified by the triple (module, event name, internal id). The name-based overloads are
+/// convenience wrappers that use a reserved module and internal id, so a caller that does not need modules can
+/// keep using plain event names.
 ///
 /// Payload storage: payloads up to INLINE_PAYLOAD_CAPACITY bytes are copied into the queue slot itself, so the
 /// common small event costs no heap allocation and the consumer reads the bytes from the same cache line as the
@@ -36,6 +77,20 @@ namespace ebe::impl {
 /// counted in PublishReport::dropped.
 class EventBus {
 public:
+    /// Snapshot of a registered event.
+    ///
+    /// `schemaId` is kept for source compatibility with the previous API. Events no longer carry a schema:
+    /// schema validation was removed from the bus, so the field is always std::nullopt.
+    struct EventDescriptor {
+        EventId                 id{};
+        std::optional<SchemaId> schemaId;
+        ModuleId                moduleId{};
+        StringId                name{};
+        EventInternalId         internalId{};
+    };
+
+    using SchemaDescriptor = SchemaRegistry::Descriptor;
+
     EventBus()  = default;
     ~EventBus() = default;
 
@@ -44,183 +99,291 @@ public:
     EventBus(EventBus&&)                 = delete;
     EventBus& operator=(EventBus&&)      = delete;
 
-    // --- event names -------------------------------------------------------------------------------
-
-    [[nodiscard]] std::optional<EventNameId> registerEventName(std::string_view eventName) {
-        return registry_.registerEventName(eventName);
+    /// Module used by the name-based C API, which has no module concept.
+    [[nodiscard]] static constexpr ModuleId defaultModule() noexcept {
+        return ModuleId{0};
     }
 
-    [[nodiscard]] bool unregisterEventName(EventNameId eventNameId) {
-        return registry_.unregisterEventName(eventNameId);
+    /// Internal id used by the name-based C API, which has no internal-id concept.
+    [[nodiscard]] static constexpr EventInternalId defaultInternalId() noexcept {
+        return EventInternalId{0};
     }
 
-    [[nodiscard]] std::optional<EventNameId> findEventName(std::string_view eventName) const {
-        return registry_.findEventName(eventName);
+    // --- strings -----------------------------------------------------------------------------------
+
+    /// Interns `str` and returns its handle.
+    ///
+    /// Idempotent: registering an already interned string returns the existing handle.
+    ///
+    /// @return std::nullopt if `str` is empty or the identifier space is exhausted.
+    [[nodiscard]] std::optional<StringId> internString(std::string_view str) {
+        const auto result = strings_.intern(str);
+        if (not result.has_value()) {
+            return std::nullopt;
+        }
+        return result->id;
     }
 
-    [[nodiscard]] std::size_t eventNameCount() const {
-        return registry_.eventNameCount();
+    [[nodiscard]] std::optional<StringId> findString(std::string_view str) const {
+        return strings_.find(str);
+    }
+
+    [[nodiscard]] std::size_t stringCount() const {
+        return strings_.size();
+    }
+
+    // --- modules -----------------------------------------------------------------------------------
+
+    /// Registers a module under an already interned name.
+    ///
+    /// @return std::nullopt if `name` is not a registered string or the module is already registered.
+    [[nodiscard]] std::optional<ModuleId> registerModule(StringId name) {
+        if (not strings_.contains(name)) {
+            return std::nullopt;
+        }
+        return modules_.intern(name);
+    }
+
+    /// Removes a module.
+    ///
+    /// @return false if the module is unknown or an event is still registered in it. Unregister the events
+    ///         first with unregisterEvent().
+    [[nodiscard]] bool unregisterModule(ModuleId module) {
+        std::lock_guard lg{mutex_};
+
+        if (const auto it = moduleEventCounts_.find(module); it != moduleEventCounts_.end() and it->second != 0) {
+            return false;
+        }
+        return modules_.release(module).has_value();
+    }
+
+    [[nodiscard]] std::optional<ModuleId> findModule(StringId name) const {
+        std::lock_guard lg{mutex_};
+        return modules_.find(name);
+    }
+
+    [[nodiscard]] std::size_t moduleCount() const {
+        std::lock_guard lg{mutex_};
+        return modules_.size();
     }
 
     // --- schemas -----------------------------------------------------------------------------------
 
-    [[nodiscard]] std::optional<SchemaId> registerSchema(std::string_view name,
-                                                         std::uint32_t    version,
-                                                         std::string_view fileIdentifier) {
-        return registry_.registerSchema(name, version, fileIdentifier);
-    }
+    [[nodiscard]] std::optional<SchemaId> registerSchema(ModuleId                      module,
+                                                         StringId                      name,
+                                                         std::span<const std::uint8_t> binarySchema) {
+        std::lock_guard lg{mutex_};
 
-    /// Registers a schema together with its binary schema (BFBS).
-    ///
-    /// Every payload published to an event bound to this schema is verified against `bfbs` before it is queued,
-    /// so a payload produced by a different layout is rejected before any subscriber sees it.
-    ///
-    /// @return std::nullopt if `name` is empty, the (name, version) pair is already registered, or `bfbs` is
-    ///         present but is not a valid binary schema.
-    [[nodiscard]] std::optional<SchemaId> registerSchema(std::string_view    name,
-                                                         std::uint32_t       version,
-                                                         std::string_view    fileIdentifier,
-                                                         const std::uint8_t* bfbs,
-                                                         std::size_t         bfbsSize) {
-        std::shared_ptr<const BinarySchema> binarySchema;
-        if (bfbs != nullptr and bfbsSize != 0) {
-            binarySchema = parseBinarySchema(bfbs, bfbsSize);
-            if (binarySchema == nullptr) {
-                return std::nullopt;
+        const auto schema = schemas_.add(module, name, binarySchema);
+        if (schema.has_value()) {
+            if (const auto descriptor = schemas_.describe(*schema); descriptor.has_value()) {
+                schemaByFingerprint_.emplace(descriptor->fingerprint, *schema);
             }
         }
-        return registry_.registerSchema(name, version, fileIdentifier, std::move(binarySchema));
+        return schema;
     }
 
     [[nodiscard]] bool unregisterSchema(SchemaId schema) {
-        return registry_.unregisterSchema(schema);
+        std::lock_guard lg{mutex_};
+
+        const auto descriptor = schemas_.release(schema);
+        if (not descriptor.has_value()) {
+            return false;
+        }
+
+        const auto [first, last] = schemaByFingerprint_.equal_range(descriptor->fingerprint);
+        for (auto it = first; it != last; ++it) {
+            if (it->second == schema) {
+                schemaByFingerprint_.erase(it);
+                break;
+            }
+        }
+        return true;
     }
 
-    [[nodiscard]] std::optional<SchemaId> findSchema(std::string_view name, std::uint32_t version) const {
-        return registry_.findSchema(name, version);
+    [[nodiscard]] std::optional<SchemaId> findSchema(ModuleId module, StringId name) const {
+        std::lock_guard lg{mutex_};
+        return schemas_.find(module, name);
+    }
+
+    [[nodiscard]] std::vector<StringId> schemaNames(ModuleId module) const {
+        std::lock_guard lg{mutex_};
+        return schemas_.listSchemaNames(module);
+    }
+
+    [[nodiscard]] std::optional<SchemaId> findSchemaByFingerprint(std::uint64_t fingerprint) const {
+        std::lock_guard lg{mutex_};
+
+        const auto it = schemaByFingerprint_.find(fingerprint);
+        if (it == schemaByFingerprint_.end()) {
+            return std::nullopt;
+        }
+        return it->second;
     }
 
     [[nodiscard]] std::optional<SchemaDescriptor> describeSchema(SchemaId schema) const {
-        return registry_.describeSchema(schema);
+        std::lock_guard lg{mutex_};
+        return schemas_.describe(schema);
     }
 
-    /// @return the binary schema registered for `schema`, or nullptr when the schema is unknown or was
-    ///         registered without one.
-    [[nodiscard]] const BinarySchema* binarySchemaOf(SchemaId schema) const {
-        return registry_.binarySchemaOf(schema);
+    [[nodiscard]] std::optional<std::uint64_t> schemaFingerprint(SchemaId schema) const {
+        std::lock_guard lg{mutex_};
+
+        const auto descriptor = schemas_.describe(schema);
+        if (not descriptor.has_value()) {
+            return std::nullopt;
+        }
+        return descriptor->fingerprint;
+    }
+
+    /// The bytes stay valid while the schema is registered and has not been released.
+    [[nodiscard]] std::optional<std::span<const std::uint8_t>> schemaBinary(SchemaId schema) const {
+        std::lock_guard lg{mutex_};
+
+        const auto descriptor = schemas_.describe(schema);
+        if (not descriptor.has_value() or descriptor->binarySchema == nullptr) {
+            return std::nullopt;
+        }
+        return std::span<const std::uint8_t>{*descriptor->binarySchema};
+    }
+
+    [[nodiscard]] std::optional<bool> schemasEqual(SchemaId lhs, SchemaId rhs) const {
+        std::lock_guard lg{mutex_};
+        return schemas_.equal(lhs, rhs);
+    }
+
+    [[nodiscard]] bool containsSchema(SchemaId schema) const {
+        std::lock_guard lg{mutex_};
+        return schemas_.contains(schema);
     }
 
     [[nodiscard]] std::size_t schemaCount() const {
-        return registry_.schemaCount();
+        std::lock_guard lg{mutex_};
+        return schemas_.size();
     }
 
     // --- events ------------------------------------------------------------------------------------
 
-    [[nodiscard]] std::optional<EventId> registerEvent(std::string_view name) {
-        return registry_.registerEvent(name);
-    }
-
-    [[nodiscard]] std::optional<EventId> registerEvent(std::string_view name, SchemaId schema) {
-        return registry_.registerEvent(name, schema);
-    }
-
-    [[nodiscard]] std::optional<EventId> registerEvent(std::string_view name,
-                                                       std::string_view schemaName,
-                                                       std::uint32_t    version,
-                                                       std::string_view fileIdentifier) {
-        return registry_.registerEvent(name, schemaName, version, fileIdentifier);
-    }
-
-    /// Registers an event together with the schema identified by (schemaName, version) and its binary schema.
+    /// Registers an event identified by (module, name, internalId).
     ///
-    /// @return std::nullopt if either name is empty, an event is already registered under `name`, the
-    ///         (schemaName, version) pair is already registered with a different file identifier or binary
-    ///         schema, or `bfbs` is present but is not a valid binary schema.
-    [[nodiscard]] std::optional<EventId> registerEvent(std::string_view    name,
-                                                       std::string_view    schemaName,
-                                                       std::uint32_t       version,
-                                                       std::string_view    fileIdentifier,
-                                                       const std::uint8_t* bfbs,
-                                                       std::size_t         bfbsSize) {
-        std::shared_ptr<const BinarySchema> binarySchema;
-        if (bfbs != nullptr and bfbsSize != 0) {
-            binarySchema = parseBinarySchema(bfbs, bfbsSize);
-            if (binarySchema == nullptr) {
-                return std::nullopt;
-            }
-        }
-        return registry_.registerEvent(name, schemaName, version, fileIdentifier, std::move(binarySchema));
+    /// `name` must already be interned with registerString().
+    ///
+    /// @return std::nullopt if `name` is not a registered string, the triple is already registered, or the
+    ///         identifier space is exhausted.
+    [[nodiscard]] std::optional<EventId> registerEvent(ModuleId module, StringId name, EventInternalId internalId) {
+        std::lock_guard lg{mutex_};
+        return registerEventLocked(module, name, internalId);
     }
 
     /// Removes the event and every subscription that references it.
     [[nodiscard]] bool unregisterEvent(EventId event) {
-        return registry_.unregisterEvent(event).has_value();
+        std::lock_guard lg{mutex_};
+
+        const auto descriptor = events_.release(event);
+        if (not descriptor.has_value()) {
+            return false;
+        }
+
+        routes_.removeEvent(event);
+
+        if (const auto moduleIt = moduleEventCounts_.find(descriptor->moduleId); moduleIt != moduleEventCounts_.end()) {
+            if (--moduleIt->second == 0) {
+                moduleEventCounts_.erase(moduleIt);
+            }
+        }
+
+        return true;
     }
 
-    [[nodiscard]] std::optional<EventId> findEvent(std::string_view eventName) const {
-        return registry_.findEvent(eventName);
+    [[nodiscard]] std::optional<EventId> findEvent(ModuleId module, StringId name, EventInternalId internalId) const {
+        std::lock_guard lg{mutex_};
+        return events_.find(module, name, internalId);
     }
 
     [[nodiscard]] std::optional<EventDescriptor> describe(EventId event) const {
-        return registry_.describeEvent(event);
+        std::lock_guard lg{mutex_};
+
+        const auto descriptor = events_.describe(event);
+        if (not descriptor.has_value()) {
+            return std::nullopt;
+        }
+
+        return EventDescriptor{
+            .id         = descriptor->eventId,
+            .schemaId   = std::nullopt,
+            .moduleId   = descriptor->moduleId,
+            .name       = descriptor->name,
+            .internalId = descriptor->internalId,
+        };
+    }
+
+    /// @return the names of the events registered in `module`.
+    [[nodiscard]] std::vector<StringId> eventNames(ModuleId module) const {
+        return events_.listEventNames(module);
     }
 
     [[nodiscard]] std::size_t eventCount() const {
-        return registry_.eventCount();
+        std::lock_guard lg{mutex_};
+        return events_.size();
     }
 
     // --- subscribers -------------------------------------------------------------------------------
 
-    /// Registers a type-erased subscriber.
-    ///
-    /// @return std::nullopt if `object` or `process` is null or the identifier space is exhausted.
     [[nodiscard]] std::optional<SubscriberId> registerSubscriber(void* object, SubscriberProcessFn process) {
-        return registry_.registerSubscriber(object, process);
+        return subscribers_.add(object, process);
     }
 
     /// Removes the subscriber and every subscription that references it.
     ///
-    /// @return false if the subscriber is unknown.
+    /// Blocks until no callback is running, so the caller may destroy the subscriber's `object` once this
+    /// returns.
     [[nodiscard]] bool unregisterSubscriber(SubscriberId subscriber) {
-        return registry_.unregisterSubscriber(subscriber);
+        if (not subscribers_.remove(subscriber)) {
+            return false;
+        }
+        routes_.removeSubscriber(subscriber);
+        return true;
     }
 
-    /// Subscribes `subscriber` to `event`.
-    ///
-    /// @return false if the event or the subscriber is unknown, or the subscription already exists.
     [[nodiscard]] bool subscribe(EventId event, SubscriberId subscriber) {
-        return registry_.subscribe(event, subscriber);
+        std::lock_guard lg{mutex_};
+
+        if (not events_.describe(event).has_value()) {
+            return false;
+        }
+        if (not subscribers_.contains(subscriber)) {
+            return false;
+        }
+        return routes_.subscribe(event, subscriber);
     }
 
-    /// Removes the subscription.
-    ///
-    /// @return false if the event is unknown or the subscriber is not subscribed to it.
     [[nodiscard]] bool unsubscribe(EventId event, SubscriberId subscriber) {
-        return registry_.unsubscribe(event, subscriber);
+        std::lock_guard lg{mutex_};
+
+        if (not events_.describe(event).has_value()) {
+            return false;
+        }
+        return routes_.unsubscribe(event, subscriber);
     }
 
     // --- publishing --------------------------------------------------------------------------------
 
     /// Copies `payload` once and appends one queue entry per subscriber of `event`.
     ///
-    /// An empty payload is accepted only for events without a schema. For an event with a schema an empty
-    /// payload is rejected for every subscriber.
-    ///
     /// @return std::nullopt if the event is unknown; otherwise the per-subscriber outcome.
     [[nodiscard]] std::optional<PublishReport> publish(EventId event, Payload payload) {
-        const auto* route = registry_.snapshot()->find(event);
-        if (route == nullptr) {
+        const auto subscriberIds = subscribersOf(event);
+        if (not subscriberIds.has_value()) {
             return std::nullopt;
         }
 
         PublishReport report;
-        if (route->subscribers.empty()) {
+        if (subscriberIds->empty()) {
             return report;
         }
 
-        if ((payload.data == nullptr and payload.size != 0) or (route->schema.has_value() and payload.empty()) or
-            not payloadMatchesRoute(*route, payload.data, payload.size)) {
-            report.rejected = route->subscribers.size();
+        if (payload.data == nullptr and payload.size != 0) {
+            report.rejected = subscriberIds->size();
             return report;
         }
 
@@ -231,10 +394,16 @@ public:
             sharedBuffer = std::make_shared<const std::vector<std::uint8_t>>(payload.data, payload.data + payload.size);
         }
 
-        for (const auto& subscriber : route->subscribers) {
+        for (const auto subscriber : *subscriberIds) {
+            const auto state = subscribers_.describe(subscriber);
+            if (state == nullptr) {
+                ++report.rejected;
+                continue;
+            }
+
             PublishData entry;
             entry.event = event;
-            entry.state = subscriber;
+            entry.state = state;
             entry.size  = payload.size;
             if (payload.size <= INLINE_PAYLOAD_CAPACITY) {
                 if (payload.size != 0) {
@@ -264,30 +433,33 @@ public:
     /// @return std::nullopt if the event is unknown; otherwise the per-subscriber outcome.
     [[nodiscard]] std::optional<PublishReport> publish(EventId                                          event,
                                                        std::shared_ptr<const std::vector<std::uint8_t>> payload) {
-        const auto* route = registry_.snapshot()->find(event);
-        if (route == nullptr) {
+        const auto subscriberIds = subscribersOf(event);
+        if (not subscriberIds.has_value()) {
             return std::nullopt;
         }
 
         PublishReport report;
-        if (route->subscribers.empty()) {
+        if (subscriberIds->empty()) {
             return report;
         }
 
-        const auto* data = payload ? payload->data() : nullptr;
-        const auto  size = payload ? payload->size() : 0;
-        if ((payload and payload->size() > std::numeric_limits<std::uint32_t>::max()) or
-            (route->schema.has_value() and (not payload or payload->empty())) or
-            not payloadMatchesRoute(*route, data, size)) {
-            report.rejected = route->subscribers.size();
+        const auto size = payload ? payload->size() : 0;
+        if (size > std::numeric_limits<std::uint32_t>::max()) {
+            report.rejected = subscriberIds->size();
             return report;
         }
 
-        for (const auto& subscriber : route->subscribers) {
+        for (const auto subscriber : *subscriberIds) {
+            const auto state = subscribers_.describe(subscriber);
+            if (state == nullptr) {
+                ++report.rejected;
+                continue;
+            }
+
             PublishData entry;
             entry.event = event;
-            entry.state = subscriber;
-            entry.size  = payload ? static_cast<std::uint32_t>(payload->size()) : 0;
+            entry.state = state;
+            entry.size  = static_cast<std::uint32_t>(size);
             entry.heap  = payload;
 
             // A consumer may pop the entry as soon as tryPush() returns.
@@ -347,37 +519,44 @@ public:
     // --- introspection -----------------------------------------------------------------------------
 
     [[nodiscard]] bool hasEvent(EventId event) const {
-        return registry_.snapshot()->find(event) != nullptr;
+        std::lock_guard lg{mutex_};
+        return events_.describe(event).has_value();
     }
 
     [[nodiscard]] bool hasSubscriber(SubscriberId subscriber) const {
-        return registry_.hasSubscriber(subscriber);
+        return subscribers_.contains(subscriber);
     }
 
     [[nodiscard]] std::size_t subscriberCount(EventId event) const {
-        const auto* route = registry_.snapshot()->find(event);
-        return route == nullptr ? 0 : route->subscribers.size();
+        return routes_.subscriberCount(event);
     }
 
 private:
-    /// @return true when `data`/`size` may be dispatched to the subscribers of `route`.
-    ///
-    /// The file identifier and the binary schema are checked once per publish, not once per subscriber. Both
-    /// checks are skipped when the schema does not carry them.
-    [[nodiscard]] static bool payloadMatchesRoute(const RoutingSnapshot::Route& route,
-                                                  const std::uint8_t*           data,
-                                                  std::size_t                   size) {
-        // A FlatBuffers file identifier is always four characters. Anything else is not a usable identifier, so
-        // the check is skipped rather than rejecting every payload.
-        constexpr std::size_t FILE_IDENTIFIER_LENGTH = 4;
-        if (route.fileIdentifier.size() == FILE_IDENTIFIER_LENGTH and
-            not hasFileIdentifier(data, size, route.fileIdentifier)) {
-            return false;
+    /// Caller must hold `mutex_`.
+    [[nodiscard]] std::optional<EventId> registerEventLocked(ModuleId        module,
+                                                             StringId        name,
+                                                             EventInternalId internalId) {
+        if (not strings_.name(name).has_value()) {
+            return std::nullopt;
         }
-        if (route.binarySchema != nullptr and not verifyPayload(*route.binarySchema, data, size)) {
-            return false;
+
+        const auto event = events_.add(module, name, internalId);
+        if (not event.has_value()) {
+            return std::nullopt;
         }
-        return true;
+
+        ++moduleEventCounts_[module];
+        return event;
+    }
+
+    /// @return the subscribers of `event`, or std::nullopt if the event is unknown.
+    [[nodiscard]] std::optional<std::vector<SubscriberId>> subscribersOf(EventId event) const {
+        std::lock_guard lg{mutex_};
+
+        if (not events_.describe(event).has_value()) {
+            return std::nullopt;
+        }
+        return routes_.subscribersOf(event);
     }
 
     /// Payloads up to this size live in the queue slot itself. 64 bytes covers the small control messages that
@@ -400,7 +579,22 @@ private:
         }
     };
 
-    Registry                                  registry_;
+    mutable std::mutex mutex_;
+
+    StringRegistry strings_;
+    ModuleRegistry modules_;
+    SchemaRegistry schemas_;
+    EventRegistry  events_;
+
+    SubscriberRegistry<> subscribers_;
+    SubscriberRoutes     routes_;
+
+    std::unordered_map<ModuleId, std::size_t> moduleEventCounts_;
+
+    /// Canonical-content fingerprint to schema handle. Several schemas may share one fingerprint, so a lookup
+    /// returns the first handle registered for it.
+    std::unordered_multimap<std::uint64_t, SchemaId> schemaByFingerprint_;
+
     ebe::detail::MpmcQueue<PublishData, 4096> eventQueue_;
 };
 

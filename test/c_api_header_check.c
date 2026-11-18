@@ -19,10 +19,11 @@ int ebe_c_api_header_check(void) {
         return 1;
     }
 
-    ebe_schema_info info = {0};
-    info.name            = "Ping";
-    info.version         = 1;
-    info.file_identifier = "PING";
+    static const uint8_t schema_bytes[] = {0};
+    ebe_schema_info      info           = {0};
+    info.name                           = "Ping";
+    info.binary_schema                  = schema_bytes;
+    info.binary_schema_size             = sizeof(schema_bytes);
 
     ebe_event_id event = 0;
     if (ebe_register_event_with_schema(bus, "Ping", &info, &event) != EBE_STATUS_OK) {

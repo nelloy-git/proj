@@ -7,7 +7,7 @@ file(GLOB SCHEMAS CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/*.fbs")
 
 # Do not set FLATBUFFERS_FLATC_EXECUTABLE here: build_flatbuffers() then uses the `flatc` target, which gives the
 # code generation step a real dependency on the compiler instead of racing against it on a clean build.
-set(FLATBUFFERS_FLATC_SCHEMA_EXTRA_ARGS "--cpp-std=C++17" "--cpp-static-reflection")
+# FLATBUFFERS_FLATC_SCHEMA_EXTRA_ARGS is set in the top-level CMakeLists.txt so every schema target inherits it.
 
 build_flatbuffers("${SCHEMAS}" "" FbSchemas "" "${CMAKE_CURRENT_BINARY_DIR}" "" "")
 

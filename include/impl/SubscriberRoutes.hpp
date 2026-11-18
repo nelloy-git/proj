@@ -132,7 +132,7 @@ public:
     }
 
 private:
-    std::mutex mutex_;
+    mutable std::mutex mutex_;
 
     std::unordered_map<EventId, std::flat_set<SubscriberId>> routes_;
 

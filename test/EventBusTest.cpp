@@ -1,24 +1,32 @@
 #include "impl/EventBus.hpp"
 
-#include "Ping_generated.h"
-#include "Pong_generated.h"
+#include "Nested_bfbs_generated.h"
 #include "Nested_generated.h"
+#include "Ping_bfbs_generated.h"
+#include "Ping_generated.h"
+#include "Pong_bfbs_generated.h"
+#include "Pong_generated.h"
 
 #include <flatbuffers/flatbuffers.h>
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
+#include <span>
+#include <string>
 #include <thread>
 #include <vector>
 
 namespace {
 
 using ebe::EventId;
-using ebe::SchemaId;
+using ebe::EventInternalId;
+using ebe::ModuleId;
 using ebe::impl::EventBus;
 using ebe::impl::Payload;
 using ebe::impl::Result;
@@ -51,6 +59,14 @@ flatbuffers::DetachedBuffer makePong(std::int32_t value) {
     flatbuffers::FlatBufferBuilder builder;
     ebe::test::FinishPongBuffer(builder, ebe::test::CreatePong(builder, value));
     return builder.Release();
+}
+
+std::span<const std::uint8_t> pingBinarySchema() {
+    return {ebe::test::PingBinarySchema::data(), ebe::test::PingBinarySchema::size()};
+}
+
+std::span<const std::uint8_t> pongBinarySchema() {
+    return {ebe::test::PongBinarySchema::data(), ebe::test::PongBinarySchema::size()};
 }
 
 /// Builds a payload with a string, a vector of tables and a vector of scalars.
@@ -100,64 +116,211 @@ Result onReject(void* object, EventId event, Payload payload) {
     return Result::REJECTED;
 }
 
-/// Registers the Ping schema and the Ping event.
+/// Registers a module and the Ping event in it.
 struct Fixture {
     EventBus bus;
-    SchemaId schema{0};
+    ModuleId module{0};
     EventId  event{0};
 
     Fixture() {
-        schema = bus.registerSchema("Ping", 1u, "PING").value();
-        event  = bus.registerEvent("Ping", schema).value();
+        const auto moduleName = bus.internString("test").value();
+        module                = bus.registerModule(moduleName).value();
+        const auto eventName  = bus.internString("Ping").value();
+        event                 = bus.registerEvent(module, eventName, EventInternalId{1}).value();
     }
 };
 
+/// Registers `name` as a string and then as an event in the default module.
+[[nodiscard]] EventId registerNamedEvent(EventBus& bus, std::string_view name) {
+    const auto stringId = bus.internString(name);
+    return bus.registerEvent(bus.defaultModule(), *stringId, bus.defaultInternalId()).value();
+}
+
 }  // namespace
 
-TEST(EventBus, RegistersEventNames) {
+TEST(EventBus, RegistersModuleAndEvent) {
     EventBus bus;
 
-    const auto name = bus.registerEventName("Ping");
-    ASSERT_TRUE(name.has_value());
-    EXPECT_EQ(bus.eventNameCount(), 1u);
-    ASSERT_TRUE(bus.findEventName("Ping").has_value());
-    EXPECT_EQ(bus.findEventName("Ping")->value, name->value);
-}
+    const auto moduleName = bus.internString("test");
+    ASSERT_TRUE(moduleName.has_value());
+    EXPECT_EQ(bus.stringCount(), 1u);
 
-TEST(EventBus, RegistersSchemaAndEvent) {
-    Fixture fixture;
+    const auto module = bus.registerModule(*moduleName);
+    ASSERT_TRUE(module.has_value());
+    EXPECT_EQ(bus.moduleCount(), 1u);
 
-    EXPECT_EQ(fixture.bus.schemaCount(), 1u);
-    EXPECT_EQ(fixture.bus.eventCount(), 1u);
-    EXPECT_TRUE(fixture.bus.hasEvent(fixture.event));
+    const auto eventName = bus.internString("Ping");
+    ASSERT_TRUE(eventName.has_value());
+    EXPECT_EQ(bus.stringCount(), 2u);
 
-    const auto descriptor = fixture.bus.describe(fixture.event);
-    ASSERT_TRUE(descriptor.has_value());
-    EXPECT_EQ(descriptor->nameId, *fixture.bus.findEventName("Ping"));
-    ASSERT_TRUE(descriptor->schemaId.has_value());
-    EXPECT_EQ(descriptor->schemaId->value, fixture.schema.value);
-
-    const auto found = fixture.bus.findEvent("Ping");
-    ASSERT_TRUE(found.has_value());
-    EXPECT_EQ(found->value, fixture.event.value);
-}
-
-TEST(EventBus, RejectsDuplicateEvent) {
-    Fixture fixture;
-
-    EXPECT_FALSE(fixture.bus.registerEvent("Ping", fixture.schema).has_value());
-    EXPECT_EQ(fixture.bus.eventCount(), 1u);
-}
-
-TEST(EventBus, RejectsSameEventNameTwice) {
-    EventBus bus;
-
-    const auto first  = bus.registerEvent("Ping");
-    const auto second = bus.registerEvent("Ping");
-    ASSERT_TRUE(first.has_value());
-    EXPECT_FALSE(second.has_value());
+    const auto event = bus.registerEvent(*module, *eventName, EventInternalId{7});
+    ASSERT_TRUE(event.has_value());
     EXPECT_EQ(bus.eventCount(), 1u);
-    EXPECT_EQ(bus.eventNameCount(), 1u);
+    EXPECT_TRUE(bus.hasEvent(*event));
+
+    const auto foundModule = bus.findModule(*moduleName);
+    ASSERT_TRUE(foundModule.has_value());
+    EXPECT_EQ(foundModule->value, module->value);
+
+    const auto foundEvent = bus.findEvent(*module, *eventName, EventInternalId{7});
+    ASSERT_TRUE(foundEvent.has_value());
+    EXPECT_EQ(foundEvent->value, event->value);
+
+    const auto descriptor = bus.describe(*event);
+    ASSERT_TRUE(descriptor.has_value());
+    EXPECT_EQ(descriptor->id.value, event->value);
+    EXPECT_EQ(descriptor->moduleId.value, module->value);
+    EXPECT_EQ(descriptor->name.value, eventName->value);
+    EXPECT_EQ(descriptor->internalId.value, 7u);
+    EXPECT_FALSE(descriptor->schemaId.has_value());
+}
+
+TEST(EventBus, RejectsDuplicateModule) {
+    EventBus bus;
+
+    const auto name = bus.internString("test").value();
+    ASSERT_TRUE(bus.registerModule(name).has_value());
+    EXPECT_FALSE(bus.registerModule(name).has_value());
+    EXPECT_EQ(bus.moduleCount(), 1u);
+}
+
+TEST(EventBus, RejectsDuplicateEventTriple) {
+    Fixture fixture;
+
+    const auto name = fixture.bus.findString("Ping").value();
+    EXPECT_FALSE(fixture.bus.registerEvent(fixture.module, name, EventInternalId{1}).has_value());
+    EXPECT_EQ(fixture.bus.eventCount(), 1u);
+}
+
+TEST(EventBus, AllowsSameNameWithDifferentInternalId) {
+    EventBus bus;
+
+    const auto moduleName = bus.internString("test").value();
+    const auto module     = bus.registerModule(moduleName).value();
+    const auto eventName  = bus.internString("Ping").value();
+    const auto first      = bus.registerEvent(module, eventName, EventInternalId{1});
+    const auto second     = bus.registerEvent(module, eventName, EventInternalId{2});
+
+    ASSERT_TRUE(first.has_value());
+    ASSERT_TRUE(second.has_value());
+    EXPECT_NE(first->value, second->value);
+    EXPECT_EQ(bus.eventCount(), 2u);
+}
+
+TEST(EventBus, UnregisterModuleFailsWhileEventExists) {
+    Fixture fixture;
+
+    EXPECT_FALSE(fixture.bus.unregisterModule(fixture.module));
+    EXPECT_TRUE(fixture.bus.unregisterEvent(fixture.event));
+    EXPECT_TRUE(fixture.bus.unregisterModule(fixture.module));
+    EXPECT_EQ(fixture.bus.moduleCount(), 0u);
+}
+
+TEST(EventBus, ListsEventNamesPerModule) {
+    EventBus bus;
+
+    const auto moduleName = bus.internString("test").value();
+    const auto module     = bus.registerModule(moduleName).value();
+    const auto pingName   = bus.internString("Ping").value();
+    const auto pongName   = bus.internString("Pong").value();
+
+    ASSERT_TRUE(bus.registerEvent(module, pingName, EventInternalId{1}).has_value());
+    ASSERT_TRUE(bus.registerEvent(module, pongName, EventInternalId{2}).has_value());
+
+    const auto names = bus.eventNames(module);
+    ASSERT_EQ(names.size(), 2u);
+    EXPECT_NE(std::find(names.begin(), names.end(), pingName), names.end());
+    EXPECT_NE(std::find(names.begin(), names.end(), pongName), names.end());
+}
+
+TEST(EventBus, RegistersSchemaByModuleAndName) {
+    EventBus bus;
+
+    const auto name   = bus.internString("Ping").value();
+    const auto schema = bus.registerSchema(bus.defaultModule(), name, pingBinarySchema());
+    ASSERT_TRUE(schema.has_value());
+    EXPECT_EQ(bus.schemaCount(), 1u);
+
+    const auto descriptor = bus.describeSchema(*schema);
+    ASSERT_TRUE(descriptor.has_value());
+    EXPECT_EQ(descriptor->moduleId, bus.defaultModule());
+    EXPECT_EQ(descriptor->name, name);
+    EXPECT_NE(descriptor->binarySchema, nullptr);
+
+    // Duplicate (module, name) is rejected.
+    EXPECT_FALSE(bus.registerSchema(bus.defaultModule(), name, pingBinarySchema()).has_value());
+    EXPECT_EQ(bus.schemaCount(), 1u);
+
+    // A different name is a distinct schema.
+    const auto otherName = bus.internString("Pong").value();
+    const auto other     = bus.registerSchema(bus.defaultModule(), otherName, pongBinarySchema());
+    ASSERT_TRUE(other.has_value());
+    EXPECT_NE(*other, *schema);
+    EXPECT_EQ(bus.schemaCount(), 2u);
+
+    EXPECT_TRUE(bus.unregisterSchema(*schema));
+    EXPECT_EQ(bus.schemaCount(), 1u);
+}
+
+TEST(EventBus, ComparesSchemasByContent) {
+    EventBus bus;
+
+    const auto pingName  = bus.internString("Ping").value();
+    const auto aliasName = bus.internString("PingAlias").value();
+    const auto pongName  = bus.internString("Pong").value();
+
+    const auto ping      = bus.registerSchema(bus.defaultModule(), pingName, pingBinarySchema()).value();
+    const auto pingAlias = bus.registerSchema(bus.defaultModule(), aliasName, pingBinarySchema()).value();
+    const auto pong      = bus.registerSchema(bus.defaultModule(), pongName, pongBinarySchema()).value();
+
+    EXPECT_NE(ping, pingAlias);
+    EXPECT_EQ(bus.schemasEqual(ping, pingAlias), std::optional<bool>{true});
+    EXPECT_EQ(bus.schemasEqual(ping, pong), std::optional<bool>{false});
+    EXPECT_EQ(bus.schemasEqual(ping, SchemaId{42u}), std::nullopt);
+
+    const auto fingerprint = bus.schemaFingerprint(ping);
+    ASSERT_TRUE(fingerprint.has_value());
+
+    // ping and pingAlias share the same content, so either handle may be returned.
+    const auto found = bus.findSchemaByFingerprint(*fingerprint);
+    ASSERT_TRUE(found.has_value());
+    EXPECT_EQ(bus.schemasEqual(*found, ping), std::optional<bool>{true});
+}
+
+TEST(EventBus, SchemaIsNotAttachedToEvent) {
+    EventBus bus;
+
+    const auto schemaName = bus.internString("Ping").value();
+    const auto schema     = bus.registerSchema(bus.defaultModule(), schemaName, pingBinarySchema()).value();
+    const auto name       = bus.internString("Ping").value();
+    const auto event      = bus.registerEvent(bus.defaultModule(), name, bus.defaultInternalId());
+    ASSERT_TRUE(event.has_value());
+    EXPECT_FALSE(bus.describe(*event)->schemaId.has_value());
+    EXPECT_TRUE(bus.containsSchema(schema));
+}
+
+TEST(EventBus, RegistersSchemaAndEventSeparately) {
+    EventBus bus;
+
+    const auto schemaName = bus.internString("Ping").value();
+    const auto schema     = bus.registerSchema(bus.defaultModule(), schemaName, pingBinarySchema());
+    ASSERT_TRUE(schema.has_value());
+
+    const auto name = bus.internString("Ping");
+    ASSERT_TRUE(name.has_value());
+
+    const auto event = bus.registerEvent(bus.defaultModule(), *name, bus.defaultInternalId());
+    ASSERT_TRUE(event.has_value());
+    EXPECT_EQ(bus.schemaCount(), 1u);
+    EXPECT_TRUE(bus.containsSchema(*schema));
+}
+
+TEST(EventBus, RegisterEventWithEmptyNameFails) {
+    EventBus bus;
+
+    EXPECT_FALSE(bus.internString("").has_value());
+    EXPECT_FALSE(bus.registerEvent(bus.defaultModule(), StringId{42u}, bus.defaultInternalId()).has_value());
+    EXPECT_EQ(bus.eventCount(), 0u);
 }
 
 TEST(EventBus, SubscribesAndPublishes) {
@@ -229,24 +392,10 @@ TEST(EventBus, PublishQueuesOneEntryPerSubscriber) {
     EXPECT_EQ(second.values.size(), 1u);
 }
 
-TEST(EventBus, RejectsEmptyPayloadForSchemaEvent) {
-    Fixture fixture;
-    Sink    sink;
-
-    const auto subscriber = fixture.bus.registerSubscriber(&sink, &onPing).value();
-    ASSERT_TRUE(fixture.bus.subscribe(fixture.event, subscriber));
-
-    const auto report = fixture.bus.publish(fixture.event, Payload{});
-    ASSERT_TRUE(report.has_value());
-    EXPECT_EQ(report->queued, 0u);
-    EXPECT_EQ(report->rejected, 1u);
-    EXPECT_EQ(fixture.bus.pendingCount(), 0u);
-}
-
-TEST(EventBus, PublishesSchemaLessEventWithEmptyPayload) {
+TEST(EventBus, PublishesEmptyPayload) {
     EventBus bus;
 
-    const auto event = bus.registerEvent("Tick").value();
+    const auto event = registerNamedEvent(bus, "Tick");
 
     Sink       sink;
     const auto subscriber = bus.registerSubscriber(&sink, &onPing).value();
@@ -271,7 +420,6 @@ TEST(EventBus, ExecuteAllCountsRejectedSubscribers) {
     const auto subscriber = fixture.bus.registerSubscriber(&sink, &onReject).value();
     ASSERT_TRUE(fixture.bus.subscribe(fixture.event, subscriber));
 
-    // A valid Ping payload reaches the subscriber, which rejects it.
     const auto buffer = makePing(1);
     ASSERT_TRUE(fixture.bus.publish(fixture.event, asPayload(buffer)).has_value());
 
@@ -329,7 +477,7 @@ TEST(EventBus, UnregisterSubscriberRemovesSubscriptions) {
 /// the subscriber's `object` as soon as it returns.
 TEST(EventBus, UnregisterSubscriberWaitsForInFlightCallback) {
     EventBus   bus;
-    const auto event = bus.registerEvent("Ping").value();
+    const auto event = registerNamedEvent(bus, "Ping");
 
     struct BlockingSink {
         std::atomic<bool>* entered{nullptr};
@@ -392,7 +540,7 @@ TEST(EventBus, RejectsDuplicateSubscription) {
 TEST(EventBus, DeliversSmallPayloadFromInlineStorage) {
     EventBus bus;
 
-    const auto event = bus.registerEvent("Bytes").value();
+    const auto event = registerNamedEvent(bus, "Bytes");
 
     ByteSink   sink;
     const auto subscriber = bus.registerSubscriber(&sink, &onBytes).value();
@@ -411,7 +559,7 @@ TEST(EventBus, DeliversSmallPayloadFromInlineStorage) {
 TEST(EventBus, DeliversLargePayloadFromSharedHeapBuffer) {
     EventBus bus;
 
-    const auto event = bus.registerEvent("Bytes").value();
+    const auto event = registerNamedEvent(bus, "Bytes");
 
     ByteSink   first;
     ByteSink   second;
@@ -438,7 +586,7 @@ TEST(EventBus, DeliversLargePayloadFromSharedHeapBuffer) {
 TEST(EventBus, DeliversPayloadAtInlineCapacityBoundary) {
     EventBus bus;
 
-    const auto event = bus.registerEvent("Bytes").value();
+    const auto event = registerNamedEvent(bus, "Bytes");
 
     ByteSink   sink;
     const auto subscriber = bus.registerSubscriber(&sink, &onBytes).value();
@@ -452,11 +600,10 @@ TEST(EventBus, DeliversPayloadAtInlineCapacityBoundary) {
     }
 }
 
-
 TEST(EventBus, PublishesSharedPayloadWithoutCopy) {
     EventBus bus;
 
-    const auto event = bus.registerEvent("Bytes").value();
+    const auto event = registerNamedEvent(bus, "Bytes");
 
     ByteSink   sink;
     const auto subscriber = bus.registerSubscriber(&sink, &onBytes).value();
@@ -471,7 +618,6 @@ TEST(EventBus, PublishesSharedPayloadWithoutCopy) {
     EXPECT_EQ(dispatched.completed, 1u);
     EXPECT_EQ(sink.bytes, *payload);
 }
-
 
 TEST(EventBus, UnregisterSubscriberRejectsQueuedEntries) {
     Fixture fixture;
@@ -492,7 +638,7 @@ TEST(EventBus, UnregisterSubscriberRejectsQueuedEntries) {
     EXPECT_TRUE(sink.values.empty());
 }
 
-TEST(EventBus, SnapshotReflectsSubscriptionChanges) {
+TEST(EventBus, SubscriptionChangesReflectedInCount) {
     Fixture fixture;
     Sink    sink;
 
@@ -509,173 +655,10 @@ TEST(EventBus, SnapshotReflectsSubscriptionChanges) {
     EXPECT_EQ(report->queued, 0u);
 }
 
-namespace {
-
-/// Registers the Ping schema together with its embedded binary schema and the Ping event.
-struct BinarySchemaFixture {
-    EventBus bus;
-    SchemaId schema{0};
-    EventId  event{0};
-
-    BinarySchemaFixture() {
-        schema = bus.registerSchema("Ping",
-                                    1u,
-                                    "PING",
-                                    ebe::test::Ping::BinarySchema::data(),
-                                    ebe::test::Ping::BinarySchema::size())
-                     .value();
-        event = bus.registerEvent("Ping", schema).value();
-    }
-};
-
-/// A buffer that carries the PING file identifier but whose root offset points far beyond the buffer, so only
-/// the binary schema check can reject it.
-std::vector<std::uint8_t> makeCorruptPing() {
-    std::vector<std::uint8_t> payload(16, 0u);
-    payload[0] = 0xFF;
-    payload[1] = 0xFF;
-    payload[2] = 0xFF;
-    payload[3] = 0x7F;
-    payload[4] = 'P';
-    payload[5] = 'I';
-    payload[6] = 'N';
-    payload[7] = 'G';
-    return payload;
-}
-
-}  // namespace
-
-TEST(EventBus, AcceptsPayloadMatchingBinarySchema) {
-    BinarySchemaFixture fixture;
-    Sink                sink;
-
-    const auto subscriber = fixture.bus.registerSubscriber(&sink, &onPing).value();
-    ASSERT_TRUE(fixture.bus.subscribe(fixture.event, subscriber));
-
-    const auto buffer = makePing(42);
-    const auto report = fixture.bus.publish(fixture.event, asPayload(buffer));
-    ASSERT_TRUE(report.has_value());
-    EXPECT_EQ(report->queued, 1u);
-    EXPECT_EQ(report->rejected, 0u);
-
-    const auto dispatched = fixture.bus.executeAll();
-    EXPECT_EQ(dispatched.completed, 1u);
-    ASSERT_EQ(sink.values.size(), 1u);
-    EXPECT_EQ(sink.values.front(), 42);
-}
-
-TEST(EventBus, RejectsPayloadWithWrongFileIdentifier) {
-    BinarySchemaFixture fixture;
-    Sink                sink;
-
-    const auto subscriber = fixture.bus.registerSubscriber(&sink, &onPing).value();
-    ASSERT_TRUE(fixture.bus.subscribe(fixture.event, subscriber));
-
-    const auto buffer = makePong(7);
-    const auto report = fixture.bus.publish(fixture.event, asPayload(buffer));
-    ASSERT_TRUE(report.has_value());
-    EXPECT_EQ(report->queued, 0u);
-    EXPECT_EQ(report->rejected, 1u);
-    EXPECT_EQ(fixture.bus.pendingCount(), 0u);
-}
-
-TEST(EventBus, RejectsPayloadThatFailsBinarySchemaVerification) {
-    BinarySchemaFixture fixture;
-    Sink                sink;
-
-    const auto subscriber = fixture.bus.registerSubscriber(&sink, &onPing).value();
-    ASSERT_TRUE(fixture.bus.subscribe(fixture.event, subscriber));
-
-    const auto payload = makeCorruptPing();
-    const auto report =
-        fixture.bus.publish(fixture.event, Payload{payload.data(), static_cast<std::uint32_t>(payload.size())});
-    ASSERT_TRUE(report.has_value());
-    EXPECT_EQ(report->queued, 0u);
-    EXPECT_EQ(report->rejected, 1u);
-    EXPECT_EQ(fixture.bus.pendingCount(), 0u);
-}
-
-TEST(EventBus, RejectsSharedPayloadThatFailsBinarySchemaVerification) {
-    BinarySchemaFixture fixture;
-    Sink                sink;
-
-    const auto subscriber = fixture.bus.registerSubscriber(&sink, &onPing).value();
-    ASSERT_TRUE(fixture.bus.subscribe(fixture.event, subscriber));
-
-    const auto payload = std::make_shared<const std::vector<std::uint8_t>>(16, 0u);
-    const auto report  = fixture.bus.publish(fixture.event, payload);
-    ASSERT_TRUE(report.has_value());
-    EXPECT_EQ(report->queued, 0u);
-    EXPECT_EQ(report->rejected, 1u);
-    EXPECT_EQ(fixture.bus.pendingCount(), 0u);
-}
-
-TEST(EventBus, RejectsInvalidBinarySchemaAtRegistration) {
+TEST(EventBus, AcceptsNestedPayload) {
     EventBus bus;
 
-    const std::uint8_t garbage[8] = {};
-    EXPECT_FALSE(bus.registerSchema("Ping", 1u, "PING", garbage, sizeof(garbage)).has_value());
-    EXPECT_EQ(bus.schemaCount(), 0u);
-}
-
-TEST(EventBus, RejectsConflictingBinarySchemaForReusedSchema) {
-    EventBus bus;
-
-    // Same (name, version, file identifier) but a different layout: the second registration must not silently
-    // reuse the first schema.
-    ASSERT_TRUE(bus.registerSchema("Ping",
-                                   1u,
-                                   "PING",
-                                   ebe::test::Ping::BinarySchema::data(),
-                                   ebe::test::Ping::BinarySchema::size())
-                    .has_value());
-
-    EXPECT_FALSE(bus.registerEvent("Pong",
-                                   "Ping",
-                                   1u,
-                                   "PING",
-                                   ebe::test::Pong::BinarySchema::data(),
-                                   ebe::test::Pong::BinarySchema::size())
-                     .has_value());
-}
-
-TEST(EventBus, UpgradesSchemaWithBinarySchema) {
-    EventBus bus;
-
-    const auto schema = bus.registerSchema("Ping", 1u, "PING").value();
-    const auto event  = bus.registerEvent("Ping", schema).value();
-
-    // Attaching a binary schema to an already registered (name, version) pair is allowed.
-    ASSERT_TRUE(bus.registerEvent("Ping2",
-                                  "Ping",
-                                  1u,
-                                  "PING",
-                                  ebe::test::Ping::BinarySchema::data(),
-                                  ebe::test::Ping::BinarySchema::size())
-                    .has_value());
-
-    Sink       sink;
-    const auto subscriber = bus.registerSubscriber(&sink, &onPing).value();
-    ASSERT_TRUE(bus.subscribe(event, subscriber));
-
-    // The original event now verifies against the attached binary schema.
-    const auto payload = makeCorruptPing();
-    const auto report  = bus.publish(event, Payload{payload.data(), static_cast<std::uint32_t>(payload.size())});
-    ASSERT_TRUE(report.has_value());
-    EXPECT_EQ(report->queued, 0u);
-    EXPECT_EQ(report->rejected, 1u);
-}
-
-TEST(EventBus, AcceptsNestedPayloadWithStringsAndVectors) {
-    EventBus bus;
-
-    const auto schema = bus.registerSchema("Nested",
-                                           1u,
-                                           "NEST",
-                                           ebe::test::Nested::BinarySchema::data(),
-                                           ebe::test::Nested::BinarySchema::size())
-                            .value();
-    const auto event = bus.registerEvent("Nested", schema).value();
+    const auto event = registerNamedEvent(bus, "Nested");
 
     ByteSink   sink;
     const auto subscriber = bus.registerSubscriber(&sink, &onBytes).value();
@@ -691,27 +674,16 @@ TEST(EventBus, AcceptsNestedPayloadWithStringsAndVectors) {
     EXPECT_EQ(dispatched.completed, 1u);
 }
 
-TEST(EventBus, RejectsTruncatedNestedPayload) {
-    EventBus bus;
+TEST(EventBus, RejectsNullPayloadWithNonZeroSize) {
+    Fixture fixture;
+    Sink    sink;
 
-    const auto schema = bus.registerSchema("Nested",
-                                           1u,
-                                           "NEST",
-                                           ebe::test::Nested::BinarySchema::data(),
-                                           ebe::test::Nested::BinarySchema::size())
-                            .value();
-    const auto event = bus.registerEvent("Nested", schema).value();
+    const auto subscriber = fixture.bus.registerSubscriber(&sink, &onPing).value();
+    ASSERT_TRUE(fixture.bus.subscribe(fixture.event, subscriber));
 
-    ByteSink   sink;
-    const auto subscriber = bus.registerSubscriber(&sink, &onBytes).value();
-    ASSERT_TRUE(bus.subscribe(event, subscriber));
-
-    // Keep the file identifier but drop the rest: the offsets now point past the end of the buffer.
-    const auto buffer = makeNested();
-    const auto report = bus.publish(event, Payload{buffer.data(), 8u});
+    const auto report = fixture.bus.publish(fixture.event, Payload{nullptr, 4u});
     ASSERT_TRUE(report.has_value());
     EXPECT_EQ(report->queued, 0u);
     EXPECT_EQ(report->rejected, 1u);
-    EXPECT_EQ(bus.pendingCount(), 0u);
+    EXPECT_EQ(fixture.bus.pendingCount(), 0u);
 }
-

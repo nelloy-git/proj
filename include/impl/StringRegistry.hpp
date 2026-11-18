@@ -7,6 +7,7 @@
 #include <cstring>
 #include <limits>
 #include <memory_resource>
+#include <mutex>
 #include <optional>
 #include <string_view>
 #include <unordered_map>
@@ -112,13 +113,18 @@ public:
         return id2string_[index];
     }
 
+    [[nodiscard]] bool contains(StringId id) const {
+        std::lock_guard lg{mutex_};
+        return id.value > 0 and id.value < id2string_.size();
+    }
+
     [[nodiscard]] std::size_t size() const {
         std::lock_guard lg{mutex_};
         return string2id_.size();
     }
 
 private:
-    std::mutex mutex_;
+    mutable std::mutex mutex_;
 
     // Declared before the containers so that it outlives them: they hold views into its memory.
     std::pmr::monotonic_buffer_resource arena_;

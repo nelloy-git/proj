@@ -52,14 +52,21 @@ public:
     /// @return false if the subscriber is unknown. Callers that also own the event -> subscribers
     ///         index must drop the subscriber's routes themselves.
     [[nodiscard]] bool remove(SubscriberId subscriberId) {
-        std::lock_guard lg{mutex_};
+        std::shared_ptr<Subscriber> removed;
+        {
+            std::lock_guard lg{mutex_};
 
-        const auto      it = subscribers_.find(subscriberId);
-        if (it == subscribers_.end()) {
-            return false;
+            const auto it = subscribers_.find(subscriberId);
+            if (it == subscribers_.end()) {
+                return false;
+            }
+            removed = std::move(it->second);
+            subscribers_.erase(it);
         }
-        it->second->die();
-        subscribers_.erase(it);
+
+        // Block outside the registry lock: a callback that is still running may call back into the bus (for
+        // example publish()), and holding the lock here would deadlock with it.
+        removed->die();
         return true;
     }
 
@@ -84,7 +91,7 @@ public:
     }
 
 private:
-    std::mutex mutex_;
+    mutable std::mutex mutex_;
 
     std::uint64_t                                                 nextId_{1u};
     std::unordered_map<SubscriberId, std::shared_ptr<Subscriber>> subscribers_;
