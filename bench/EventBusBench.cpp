@@ -186,7 +186,7 @@ Result runSingleThreaded(ebe_bus*                      bus,
             if (ebe_publish(bus, event, asBuffer(payload), &report) != EBE_STATUS_OK) {
                 return {};
             }
-            dropped += report.dropped;
+            dropped += report.skipped;
             rejected += report.rejected;
             if (report.queued == 0) {
                 break;
@@ -249,8 +249,8 @@ Result runConcurrent(ebe_bus*                      bus,
     for (int i = 0; i < workers; ++i) {
         threads.emplace_back([&] {
             while (not stop.load(std::memory_order_acquire)) {
-                ebe_result result = EBE_RESULT_REJECTED;
-                const auto status = ebe_execute_next(bus, &result);
+                ebe_dispatch_report report{};
+                const auto          status = ebe_execute_next_batch(bus, &report);
                 if (status == EBE_STATUS_EMPTY) {
                     std::this_thread::yield();
                     continue;
@@ -258,10 +258,9 @@ Result runConcurrent(ebe_bus*                      bus,
                 if (status != EBE_STATUS_OK) {
                     break;
                 }
-                if (result == EBE_RESULT_REJECTED) {
-                    rejectedCount.fetch_add(1, std::memory_order_relaxed);
-                }
-                processed.fetch_add(1, std::memory_order_relaxed);
+                rejectedCount.fetch_add(report.rejected, std::memory_order_relaxed);
+                processed.fetch_add(report.completed + report.rejected + report.unsubscribed,
+                                    std::memory_order_relaxed);
             }
         });
     }
@@ -278,7 +277,7 @@ Result runConcurrent(ebe_bus*                      bus,
         if (ebe_publish(bus, event, asBuffer(payload), &report) != EBE_STATUS_OK) {
             break;
         }
-        dropped += report.dropped;
+        dropped += report.skipped;
         rejected += report.rejected;
         if (report.queued == 0 and report.rejected != 0) {
             failed.store(true, std::memory_order_release);
@@ -288,7 +287,7 @@ Result runConcurrent(ebe_bus*                      bus,
             ++sequence;
             published += report.queued;
         }
-        if (report.dropped != 0) {
+        if (report.skipped != 0) {
             std::this_thread::yield();
         }
     }
@@ -303,11 +302,9 @@ Result runConcurrent(ebe_bus*                      bus,
     }
 
     // Drain anything the workers left behind so the next repetition starts with an empty queue.
-    ebe_result leftover = EBE_RESULT_REJECTED;
-    while (ebe_execute_next(bus, &leftover) == EBE_STATUS_OK) {
-        if (leftover == EBE_RESULT_REJECTED) {
-            ++rejected;
-        }
+    ebe_dispatch_report leftover{};
+    while (ebe_execute_next_batch(bus, &leftover) == EBE_STATUS_OK) {
+        rejected += leftover.rejected;
     }
 
     rejected += rejectedCount.load(std::memory_order_relaxed);

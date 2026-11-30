@@ -1,11 +1,12 @@
 # Benchmarks
 
-Two binaries, both buildable in any preset:
+Three binaries, all buildable in any preset:
 
 | Target | What it measures |
 |---|---|
 | `EventBusBench` | Throughput and delivery latency of the bus itself (raw and FlatBuffers payloads, 1..8 workers) |
 | `EventBusComparison` | The same bus next to workloads that are easy to picture: a function call, `memcpy`, an atomic, a hand-written queue |
+| `MultiSubscriberBench` | Scaling with independent subscribers drained by independent workers |
 
 ## Running
 
@@ -71,6 +72,52 @@ those two are the honest pair.
 `0.45x` of the single-threaded row is expected, not a regression: one subscriber serialises its callbacks
 through its own lock, so a second thread adds hand-off cost without adding parallelism. To measure scaling,
 register several independent subscribers instead of adding workers to one subscriber.
+
+## MultiSubscriberBench
+
+Measures the configuration that can actually scale: independent subscribers drained by independent
+workers. Each producer owns a contiguous sequence range and publishes it to its own subscriber; the
+workers drain whichever subscriber they pick from the injection queue. The callback runs under the
+subscriber's exclusive write capture, so it updates its sink without atomics.
+
+```bash
+cmake --build --preset release --target MultiSubscriberBench
+./build/release/bench/MultiSubscriberBench --subscribers 8 --workers 6 --producers 8 --events 400000
+./build/release/bench/MultiSubscriberBench --smoke
+```
+
+| Option | Default | Meaning |
+|---|---|---|
+| `--subscribers N` | 8 | independent (event, subscriber) pairs |
+| `--producers N` | min(subscribers, hardware threads) | producer threads |
+| `--workers N` | 8 | worker threads calling `execute_next_batch` |
+| `--events N` | 200000 | total events across all producers |
+| `--mode burst\|round-robin` | `burst` | how a producer walks its subscribers |
+| `--burst N` | 64 | events per subscriber before switching (burst mode) |
+| `--repetitions N` | 5 | median of N runs |
+
+The output also reports the median setup time (registering all events and subscribers) and the
+process peak RSS.
+
+`check=OK` means every event was delivered exactly once and the checksum matches. Adding workers to a
+single subscriber cannot scale (its write capture is exclusive); this benchmark uses one subscriber
+per producer so the workers process different mailboxes in parallel. On an 8-core/16-thread socket,
+8 subscribers with 6 workers and 8 producers is a good starting point; more workers than physical
+cores oversubscribe and reduce throughput.
+
+The access pattern matters at scale. In `burst` mode a producer stays on one subscriber for `--burst`
+events, so the per-thread route cache hits and the mailbox builds a large batch. In `round-robin` mode
+a producer publishes one event per subscriber per cycle; with tens of thousands of subscribers the
+route cache misses on every publish and the batches stay tiny. Measured on this machine:
+
+| Subscribers | burst | round-robin |
+|---|---|---|
+| 10 000 | ~48M events/s | ~15M events/s |
+| 50 000 | ~54M events/s | ~12M events/s |
+| 100 000 | ~54M events/s | ~11M events/s |
+
+Setup is ~6 ms for 10k and ~120 ms for 100k subscribers; peak RSS is dominated by the mailboxes and
+grows with the number of queued events.
 
 ## EventBusBench
 

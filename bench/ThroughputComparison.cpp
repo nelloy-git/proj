@@ -390,8 +390,8 @@ Measurement runBusOneWorker(ebe_bus*                   bus,
 
     std::thread worker([&] {
         while (not stop.load(std::memory_order_acquire)) {
-            ebe_result result = EBE_RESULT_REJECTED;
-            const auto status = ebe_execute_next(bus, &result);
+            ebe_dispatch_report report{};
+            const auto          status = ebe_execute_next_batch(bus, &report);
             if (status == EBE_STATUS_EMPTY) {
                 std::this_thread::yield();
                 continue;
@@ -399,10 +399,9 @@ Measurement runBusOneWorker(ebe_bus*                   bus,
             if (status != EBE_STATUS_OK) {
                 break;
             }
-            if (result == EBE_RESULT_REJECTED) {
-                rejectedCount.fetch_add(1, std::memory_order_relaxed);
-            }
-            processed.fetch_add(1, std::memory_order_relaxed);
+            rejectedCount.fetch_add(report.rejected, std::memory_order_relaxed);
+            processed.fetch_add(report.completed + report.rejected + report.unsubscribed,
+                                std::memory_order_relaxed);
         }
     });
 
@@ -428,7 +427,7 @@ Measurement runBusOneWorker(ebe_bus*                   bus,
             ++sequence;
             published += report.queued;
         }
-        if (report.dropped != 0) {
+        if (report.skipped != 0) {
             std::this_thread::yield();
         }
     }
@@ -441,11 +440,9 @@ Measurement runBusOneWorker(ebe_bus*                   bus,
     worker.join();
 
     // Drain anything the worker left behind so the next repetition starts with an empty queue.
-    ebe_result leftover = EBE_RESULT_REJECTED;
-    while (ebe_execute_next(bus, &leftover) == EBE_STATUS_OK) {
-        if (leftover == EBE_RESULT_REJECTED) {
-            ++rejected;
-        }
+    ebe_dispatch_report leftover{};
+    while (ebe_execute_next_batch(bus, &leftover) == EBE_STATUS_OK) {
+        rejected += leftover.rejected;
     }
     rejected += rejectedCount.load(std::memory_order_relaxed);
 

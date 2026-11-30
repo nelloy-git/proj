@@ -28,7 +28,7 @@ extern "C" {
 #endif
 
 /* Bumped whenever the layout or the meaning of anything below changes. */
-#define EBE_ABI_VERSION 12u
+#define EBE_ABI_VERSION 13u
 
 #if defined(_WIN32)
 #  if defined(EBE_BUILDING_LIBRARY)
@@ -74,8 +74,9 @@ enum {
 /* Value returned by a subscriber callback. Mirrors ebe::impl::Result. */
 typedef uint32_t ebe_result;
 enum {
-    EBE_RESULT_COMPLETE = 0,
-    EBE_RESULT_REJECTED = 1
+    EBE_RESULT_COMPLETE    = 0,
+    EBE_RESULT_REJECTED    = 1,
+    EBE_RESULT_UNSUBSCRIBE = 2
 };
 
 /* A serialized FlatBuffers buffer. The callee never takes ownership of `data`. */
@@ -96,9 +97,10 @@ typedef ebe_result(EBE_CALL* ebe_process_fn)(void* user, ebe_event_id event, ebe
 /* Aggregated outcome of ebe_publish() / ebe_execute_all(). */
 typedef struct ebe_dispatch_report {
     uint64_t queued;
-    uint64_t dropped;
+    uint64_t skipped;
     uint64_t completed;
     uint64_t rejected;
+    uint64_t unsubscribed;
 } ebe_dispatch_report;
 
 /* Snapshot of a registered event. */
@@ -294,11 +296,13 @@ EBE_API ebe_status EBE_CALL ebe_publish_message(ebe_bus*             bus,
 /* Processes one queued entry. Returns EBE_STATUS_EMPTY when the queue is empty. */
 EBE_API ebe_status EBE_CALL ebe_execute_next(ebe_bus* bus, ebe_result* out_result);
 
+/* Processes one subscriber's mailbox and reports the batch outcome. Returns EBE_STATUS_EMPTY when
+ * there is no work. Prefer this over ebe_execute_next() when the caller needs the number of events
+ * that were actually processed. */
+EBE_API ebe_status EBE_CALL ebe_execute_next_batch(ebe_bus* bus, ebe_dispatch_report* out_report);
+
 /* Drains the queue, processing every entry. */
 EBE_API ebe_status EBE_CALL ebe_execute_all(ebe_bus* bus, ebe_dispatch_report* out_report);
-
-/* Returns the number of entries currently waiting in the queue. */
-EBE_API ebe_status EBE_CALL ebe_pending_count(ebe_bus* bus, uint64_t* out_count);
 
 #ifdef __cplusplus
 }  /* extern "C" */

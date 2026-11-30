@@ -33,6 +33,8 @@ ebe::impl::Result cProcessThunk(void* raw, ebe::EventId event, ebe::impl::Payloa
             return ebe::impl::Result::COMPLETE;
         case EBE_RESULT_REJECTED:
             return ebe::impl::Result::REJECTED;
+        case EBE_RESULT_UNSUBSCRIBE:
+            return ebe::impl::Result::UNSUBSCRIBE;
         default:
             return ebe::impl::Result::REJECTED;
     }
@@ -629,10 +631,11 @@ ebe_status EBE_CALL ebe_publish(ebe_bus* bus, ebe_event_id event, ebe_buffer pay
             return EBE_STATUS_UNKNOWN_EVENT;
         }
 
-        out_report->queued    = published->queued;
-        out_report->dropped   = published->dropped;
-        out_report->completed = 0;
-        out_report->rejected  = published->rejected;
+        out_report->queued       = published->queued;
+        out_report->skipped      = published->skipped;
+        out_report->completed    = 0;
+        out_report->rejected     = published->rejected;
+        out_report->unsubscribed = 0;
         return EBE_STATUS_OK;
     });
 }
@@ -656,10 +659,11 @@ ebe_status EBE_CALL ebe_publish_message(ebe_bus*             bus,
             return EBE_STATUS_UNKNOWN_EVENT;
         }
 
-        out_report->queued    = published->queued;
-        out_report->dropped   = published->dropped;
-        out_report->completed = 0;
-        out_report->rejected  = published->rejected;
+        out_report->queued       = published->queued;
+        out_report->skipped      = published->skipped;
+        out_report->completed    = 0;
+        out_report->rejected     = published->rejected;
+        out_report->unsubscribed = 0;
         return EBE_STATUS_OK;
     });
 }
@@ -670,12 +674,40 @@ ebe_status EBE_CALL ebe_execute_next(ebe_bus* bus, ebe_result* out_result) {
     }
 
     return guard([&] {
-        const auto result = bus->bus.executeNext();
-        if (not result.has_value()) {
+        thread_local ebe::impl::WorkerContext ctx;
+        const auto                            report = bus->bus.executeNext(ctx);
+        if (report.total() == 0) {
             return EBE_STATUS_EMPTY;
         }
 
-        *out_result = (*result == ebe::impl::Result::COMPLETE) ? EBE_RESULT_COMPLETE : EBE_RESULT_REJECTED;
+        if (report.unsubscribed > 0) {
+            *out_result = EBE_RESULT_UNSUBSCRIBE;
+        } else if (report.rejected > 0) {
+            *out_result = EBE_RESULT_REJECTED;
+        } else {
+            *out_result = EBE_RESULT_COMPLETE;
+        }
+        return EBE_STATUS_OK;
+    });
+}
+
+ebe_status EBE_CALL ebe_execute_next_batch(ebe_bus* bus, ebe_dispatch_report* out_report) {
+    if (bus == nullptr or out_report == nullptr) {
+        return EBE_STATUS_INVALID_ARGUMENT;
+    }
+
+    return guard([&] {
+        thread_local ebe::impl::WorkerContext ctx;
+        const auto                            report = bus->bus.executeNext(ctx);
+        if (report.total() == 0) {
+            return EBE_STATUS_EMPTY;
+        }
+
+        out_report->queued       = 0;
+        out_report->skipped      = report.skipped;
+        out_report->completed    = report.processed;
+        out_report->rejected     = report.rejected;
+        out_report->unsubscribed = report.unsubscribed;
         return EBE_STATUS_OK;
     });
 }
@@ -688,21 +720,11 @@ ebe_status EBE_CALL ebe_execute_all(ebe_bus* bus, ebe_dispatch_report* out_repor
     return guard([&] {
         const auto report = bus->bus.executeAll();
 
-        out_report->queued    = 0;
-        out_report->dropped   = 0;
-        out_report->completed = report.completed;
-        out_report->rejected  = report.rejected;
-        return EBE_STATUS_OK;
-    });
-}
-
-ebe_status EBE_CALL ebe_pending_count(ebe_bus* bus, uint64_t* out_count) {
-    if (bus == nullptr or out_count == nullptr) {
-        return EBE_STATUS_INVALID_ARGUMENT;
-    }
-
-    return guard([&] {
-        *out_count = bus->bus.pendingCount();
+        out_report->queued       = 0;
+        out_report->skipped      = report.skipped;
+        out_report->completed    = report.processed;
+        out_report->rejected     = report.rejected;
+        out_report->unsubscribed = report.unsubscribed;
         return EBE_STATUS_OK;
     });
 }

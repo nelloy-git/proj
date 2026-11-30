@@ -30,6 +30,7 @@ using ebe::ModuleId;
 using ebe::impl::EventBus;
 using ebe::impl::Payload;
 using ebe::impl::Result;
+using ebe::impl::WorkerContext;
 
 struct Sink {
     std::vector<std::int32_t> values;
@@ -207,13 +208,14 @@ TEST(EventBus, AllowsSameNameWithDifferentInternalId) {
     EXPECT_EQ(bus.eventCount(), 2u);
 }
 
-TEST(EventBus, UnregisterModuleFailsWhileEventExists) {
+TEST(EventBus, UnregisterModuleSucceedsEvenWhileEventExists) {
     Fixture fixture;
 
-    EXPECT_FALSE(fixture.bus.unregisterModule(fixture.module));
-    EXPECT_TRUE(fixture.bus.unregisterEvent(fixture.event));
-    EXPECT_TRUE(fixture.bus.unregisterModule(fixture.module));
+    // Modules no longer track their event count: unregistering a module is independent of the
+    // events registered in it.
+    EXPECT_TRUE(fixture.bus.unregisterModule(fixture.module).has_value());
     EXPECT_EQ(fixture.bus.moduleCount(), 0u);
+    EXPECT_TRUE(fixture.bus.unregisterEvent(fixture.event));
 }
 
 TEST(EventBus, ListsEventNamesPerModule) {
@@ -336,12 +338,12 @@ TEST(EventBus, SubscribesAndPublishes) {
     const auto report = fixture.bus.publish(fixture.event, asPayload(buffer));
     ASSERT_TRUE(report.has_value());
     EXPECT_EQ(report->queued, 1u);
-    EXPECT_EQ(report->dropped, 0u);
+    EXPECT_EQ(report->skipped, 0u);
     EXPECT_EQ(report->rejected, 0u);
     EXPECT_TRUE(sink.values.empty());
 
     const auto dispatched = fixture.bus.executeAll();
-    EXPECT_EQ(dispatched.completed, 1u);
+    EXPECT_EQ(dispatched.processed, 1u);
     EXPECT_EQ(dispatched.rejected, 0u);
     ASSERT_EQ(sink.values.size(), 1u);
     EXPECT_EQ(sink.values.front(), 42);
@@ -358,16 +360,14 @@ TEST(EventBus, PublishDefersDelivery) {
     const auto buffer = makePing(7);
     ASSERT_TRUE(fixture.bus.publish(fixture.event, asPayload(buffer)).has_value());
     EXPECT_TRUE(sink.values.empty());
-    EXPECT_EQ(fixture.bus.pendingCount(), 1u);
 
-    const auto result = fixture.bus.executeNext();
-    ASSERT_TRUE(result.has_value());
-    EXPECT_EQ(*result, Result::COMPLETE);
+    WorkerContext ctx;
+    const auto    result = fixture.bus.executeNext(ctx);
+    EXPECT_EQ(result.processed, 1u);
     ASSERT_EQ(sink.values.size(), 1u);
     EXPECT_EQ(sink.values.front(), 7);
-    EXPECT_EQ(fixture.bus.pendingCount(), 0u);
 
-    EXPECT_FALSE(fixture.bus.executeNext().has_value());
+    EXPECT_EQ(fixture.bus.executeNext(ctx).total(), 0u);
 }
 
 TEST(EventBus, PublishQueuesOneEntryPerSubscriber) {
@@ -384,10 +384,9 @@ TEST(EventBus, PublishQueuesOneEntryPerSubscriber) {
     const auto report = fixture.bus.publish(fixture.event, asPayload(buffer));
     ASSERT_TRUE(report.has_value());
     EXPECT_EQ(report->queued, 2u);
-    EXPECT_EQ(fixture.bus.pendingCount(), 2u);
 
     const auto dispatched = fixture.bus.executeAll();
-    EXPECT_EQ(dispatched.completed, 2u);
+    EXPECT_EQ(dispatched.processed, 2u);
     EXPECT_EQ(first.values.size(), 1u);
     EXPECT_EQ(second.values.size(), 1u);
 }
@@ -424,7 +423,7 @@ TEST(EventBus, ExecuteAllCountsRejectedSubscribers) {
     ASSERT_TRUE(fixture.bus.publish(fixture.event, asPayload(buffer)).has_value());
 
     const auto dispatched = fixture.bus.executeAll();
-    EXPECT_EQ(dispatched.completed, 0u);
+    EXPECT_EQ(dispatched.processed, 0u);
     EXPECT_EQ(dispatched.rejected, 1u);
     EXPECT_TRUE(sink.values.empty());
 }
@@ -444,7 +443,7 @@ TEST(EventBus, UnsubscribeStopsDelivery) {
     EXPECT_EQ(report->queued, 0u);
 
     const auto dispatched = fixture.bus.executeAll();
-    EXPECT_EQ(dispatched.completed, 0u);
+    EXPECT_EQ(dispatched.processed, 0u);
     EXPECT_TRUE(sink.values.empty());
 }
 
@@ -504,7 +503,8 @@ TEST(EventBus, UnregisterSubscriberWaitsForInFlightCallback) {
     ASSERT_TRUE(bus.publish(event, Payload{ping.data(), static_cast<std::uint32_t>(ping.size())}).has_value());
 
     std::thread worker([&] {
-        (void)bus.executeNext();  // enters the callback and blocks there
+        WorkerContext ctx;
+        (void)bus.executeNext(ctx);  // enters the callback and blocks there
     });
 
     while (not entered.load(std::memory_order_acquire)) {
@@ -552,7 +552,7 @@ TEST(EventBus, DeliversSmallPayloadFromInlineStorage) {
     EXPECT_EQ(report->queued, 1u);
 
     const auto dispatched = bus.executeAll();
-    EXPECT_EQ(dispatched.completed, 1u);
+    EXPECT_EQ(dispatched.processed, 1u);
     EXPECT_EQ(sink.bytes, payload);
 }
 
@@ -578,7 +578,7 @@ TEST(EventBus, DeliversLargePayloadFromSharedHeapBuffer) {
     EXPECT_EQ(report->queued, 2u);
 
     const auto dispatched = bus.executeAll();
-    EXPECT_EQ(dispatched.completed, 2u);
+    EXPECT_EQ(dispatched.processed, 2u);
     EXPECT_EQ(first.bytes, payload);
     EXPECT_EQ(second.bytes, payload);
 }
@@ -595,7 +595,8 @@ TEST(EventBus, DeliversPayloadAtInlineCapacityBoundary) {
     for (const std::size_t size : {std::size_t{63}, std::size_t{64}, std::size_t{65}}) {
         const std::vector<std::uint8_t> payload(size, static_cast<std::uint8_t>(size));
         ASSERT_TRUE(bus.publish(event, Payload{payload.data(), static_cast<std::uint32_t>(payload.size())}).has_value());
-        ASSERT_TRUE(bus.executeNext().has_value());
+        WorkerContext ctx;
+        ASSERT_GT(bus.executeNext(ctx).total(), 0u);
         EXPECT_EQ(sink.bytes, payload) << "size=" << size;
     }
 }
@@ -615,7 +616,7 @@ TEST(EventBus, PublishesSharedPayloadWithoutCopy) {
     EXPECT_EQ(report->queued, 1u);
 
     const auto dispatched = bus.executeAll();
-    EXPECT_EQ(dispatched.completed, 1u);
+    EXPECT_EQ(dispatched.processed, 1u);
     EXPECT_EQ(sink.bytes, *payload);
 }
 
@@ -629,12 +630,13 @@ TEST(EventBus, UnregisterSubscriberRejectsQueuedEntries) {
     const auto buffer = makePing(5);
     ASSERT_TRUE(fixture.bus.publish(fixture.event, asPayload(buffer)).has_value());
 
-    // The entry is already queued. Unregistering must make it rejected instead of invoking a dead subscriber.
+    // The entry is already queued. Unregistering discards the mailbox, so the dead subscriber is
+    // never invoked.
     ASSERT_TRUE(fixture.bus.unregisterSubscriber(subscriber));
 
     const auto dispatched = fixture.bus.executeAll();
-    EXPECT_EQ(dispatched.completed, 0u);
-    EXPECT_EQ(dispatched.rejected, 1u);
+    EXPECT_EQ(dispatched.processed, 0u);
+    EXPECT_EQ(dispatched.rejected, 0u);
     EXPECT_TRUE(sink.values.empty());
 }
 
@@ -671,7 +673,7 @@ TEST(EventBus, AcceptsNestedPayload) {
     EXPECT_EQ(report->rejected, 0u);
 
     const auto dispatched = bus.executeAll();
-    EXPECT_EQ(dispatched.completed, 1u);
+    EXPECT_EQ(dispatched.processed, 1u);
 }
 
 TEST(EventBus, RejectsNullPayloadWithNonZeroSize) {
@@ -685,5 +687,94 @@ TEST(EventBus, RejectsNullPayloadWithNonZeroSize) {
     ASSERT_TRUE(report.has_value());
     EXPECT_EQ(report->queued, 0u);
     EXPECT_EQ(report->rejected, 1u);
-    EXPECT_EQ(fixture.bus.pendingCount(), 0u);
 }
+
+TEST(EventBus, OneShotUnsubscribeRemovesRoute) {
+    Fixture fixture;
+    Sink    sink;
+
+    const auto process = +[](void* object, EventId event, Payload payload) -> Result {
+        static_cast<void>(onPing(object, event, payload));
+        return Result::UNSUBSCRIBE;
+    };
+
+    const auto subscriber = fixture.bus.registerSubscriber(&sink, process).value();
+    ASSERT_TRUE(fixture.bus.subscribe(fixture.event, subscriber));
+
+    const auto buffer = makePing(9);
+    ASSERT_TRUE(fixture.bus.publish(fixture.event, asPayload(buffer)).has_value());
+
+    const auto dispatched = fixture.bus.executeAll();
+    EXPECT_EQ(dispatched.processed, 0u);
+    EXPECT_EQ(dispatched.unsubscribed, 1u);
+    EXPECT_EQ(fixture.bus.subscriberCount(fixture.event), 0u);
+    ASSERT_EQ(sink.values.size(), 1u);
+    EXPECT_EQ(sink.values.front(), 9);
+
+    // The route is gone: a second publish queues nothing.
+    const auto second = fixture.bus.publish(fixture.event, asPayload(buffer));
+    ASSERT_TRUE(second.has_value());
+    EXPECT_EQ(second->queued, 0u);
+}
+
+TEST(EventBus, OneShotDropsQueuedEventsOfSameRoute) {
+    Fixture fixture;
+    Sink    sink;
+
+    const auto process = +[](void* object, EventId event, Payload payload) -> Result {
+        static_cast<void>(onPing(object, event, payload));
+        return Result::UNSUBSCRIBE;
+    };
+
+    const auto subscriber = fixture.bus.registerSubscriber(&sink, process).value();
+    ASSERT_TRUE(fixture.bus.subscribe(fixture.event, subscriber));
+
+    const auto buffer = makePing(1);
+    ASSERT_TRUE(fixture.bus.publish(fixture.event, asPayload(buffer)).has_value());
+    ASSERT_TRUE(fixture.bus.publish(fixture.event, asPayload(buffer)).has_value());
+
+    const auto dispatched = fixture.bus.executeAll();
+    EXPECT_EQ(dispatched.unsubscribed, 1u);
+    EXPECT_EQ(dispatched.skipped, 1u);
+    EXPECT_EQ(sink.values.size(), 1u);
+}
+
+TEST(EventBus, PerSubscriberFifoOrder) {
+    Fixture fixture;
+    Sink    sink;
+
+    const auto subscriber = fixture.bus.registerSubscriber(&sink, &onPing).value();
+    ASSERT_TRUE(fixture.bus.subscribe(fixture.event, subscriber));
+
+    for (int i = 1; i <= 5; ++i) {
+        const auto buffer = makePing(i);
+        ASSERT_TRUE(fixture.bus.publish(fixture.event, asPayload(buffer)).has_value());
+    }
+
+    const auto dispatched = fixture.bus.executeAll();
+    EXPECT_EQ(dispatched.processed, 5u);
+    ASSERT_EQ(sink.values.size(), 5u);
+    for (int i = 0; i < 5; ++i) {
+        EXPECT_EQ(sink.values[static_cast<std::size_t>(i)], i + 1);
+    }
+}
+
+TEST(EventBus, EachSubscriberHasItsOwnMailbox) {
+    Fixture fixture;
+    Sink    first;
+    Sink    second;
+
+    const auto a = fixture.bus.registerSubscriber(&first, &onPing).value();
+    const auto b = fixture.bus.registerSubscriber(&second, &onPing).value();
+    ASSERT_TRUE(fixture.bus.subscribe(fixture.event, a));
+    ASSERT_TRUE(fixture.bus.subscribe(fixture.event, b));
+
+    const auto buffer = makePing(3);
+    ASSERT_TRUE(fixture.bus.publish(fixture.event, asPayload(buffer)).has_value());
+
+    const auto dispatched = fixture.bus.executeAll();
+    EXPECT_EQ(dispatched.processed, 2u);
+    EXPECT_EQ(first.values.size(), 1u);
+    EXPECT_EQ(second.values.size(), 1u);
+}
+

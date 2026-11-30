@@ -13,8 +13,6 @@ namespace {
 using ebe::impl::Result;
 using ebe::impl::Subscriber;
 
-using Verdict = Subscriber<>::TryLockVerdict;
-
 struct Counter {
     std::atomic<int> calls{0};
 };
@@ -28,143 +26,165 @@ Result throwingProcess(void* /*object*/, EventId /*event*/, ebe::impl::Payload /
     throw std::runtime_error{"callback failure"};
 }
 
-TEST(Subscriber, ConstructsFromObjectAndProcess) {
-    Counter      counter;
-    Subscriber<> subscriber{&counter, &countProcess};
+Result unsubscribeProcess(void* /*object*/, EventId /*event*/, ebe::impl::Payload /*payload*/) {
+    return Result::UNSUBSCRIBE;
+}
 
-    EXPECT_TRUE(subscriber.isAlive());
-    EXPECT_EQ(subscriber.tryLock(), Verdict::SUCCESS);
-    subscriber.unlock();
+TEST(Subscriber, CreateReturnsAliveStorage) {
+    Counter counter;
+    auto    storage = Subscriber<>::create(&counter, &countProcess, nullptr);
+
+    ASSERT_TRUE(storage.has_value());
+    EXPECT_TRUE(storage->operator->()->isAlive());
 }
 
 TEST(Subscriber, SupportsNonDefaultCacheLineSize) {
-    Counter         counter;
-    Subscriber<128> subscriber{&counter, &countProcess};
+    Counter counter;
+    auto    storage = Subscriber<128>::create(&counter, &countProcess, nullptr);
 
-    EXPECT_TRUE(subscriber.isAlive());
+    ASSERT_TRUE(storage.has_value());
+    EXPECT_TRUE(storage->operator->()->isAlive());
 }
 
-TEST(Subscriber, TryLockSucceedsThenReportsBusy) {
-    Counter      counter;
-    Subscriber<> subscriber{&counter, &countProcess};
+TEST(Subscriber, TryCaptureWriteSucceedsThenReportsBusy) {
+    Counter counter;
+    auto    storage = Subscriber<>::create(&counter, &countProcess, nullptr);
+    ASSERT_TRUE(storage.has_value());
 
-    EXPECT_EQ(subscriber.tryLock(), Verdict::SUCCESS);
-    EXPECT_EQ(subscriber.tryLock(), Verdict::BUSY);
+    auto first = storage->operator->()->tryCaptureWrite();
+    ASSERT_TRUE(first.has_value());
+    EXPECT_FALSE(storage->operator->()->tryCaptureWrite().has_value());
 
-    subscriber.unlock();
-    EXPECT_EQ(subscriber.tryLock(), Verdict::SUCCESS);
-    subscriber.unlock();
+    first.reset();
+    EXPECT_TRUE(storage->operator->()->tryCaptureWrite().has_value());
 }
 
 TEST(Subscriber, MarkDeadIsNonBlockingAndMakesStateDead) {
-    Counter      counter;
-    Subscriber<> subscriber{&counter, &countProcess};
+    Counter counter;
+    auto    storage = Subscriber<>::create(&counter, &countProcess, nullptr);
+    ASSERT_TRUE(storage.has_value());
 
-    ASSERT_EQ(subscriber.tryLock(), Verdict::SUCCESS);
+    auto capture = storage->operator->()->tryCaptureWrite();
+    ASSERT_TRUE(capture.has_value());
 
-    subscriber.markDead();  // must not block while the lock is held
+    storage->operator->()->markDead();  // must not block while the capture is held
 
-    EXPECT_FALSE(subscriber.isAlive());
-    EXPECT_EQ(subscriber.tryLock(), Verdict::DEAD);
-
-    subscriber.unlock();
+    EXPECT_FALSE(storage->operator->()->isAlive());
+    EXPECT_FALSE(storage->operator->()->tryCaptureWrite().has_value());
 }
 
-TEST(Subscriber, DieWaitsForInFlightLock) {
-    Counter      counter;
-    Subscriber<> subscriber{&counter, &countProcess};
+TEST(Subscriber, DieWaitsForInFlightCapture) {
+    Counter counter;
+    auto    storage = Subscriber<>::create(&counter, &countProcess, nullptr);
+    ASSERT_TRUE(storage.has_value());
 
-    ASSERT_EQ(subscriber.tryLock(), Verdict::SUCCESS);
+    auto capture = storage->operator->()->tryCaptureWrite();
+    ASSERT_TRUE(capture.has_value());
 
     std::atomic<bool> dieReturned{false};
     std::thread       killer([&] {
-        subscriber.die();
+        storage->operator->()->die();
         dieReturned.store(true, std::memory_order_release);
     });
 
-    // die() must block while the lock is held.
     std::this_thread::sleep_for(std::chrono::milliseconds(50));
     EXPECT_FALSE(dieReturned.load(std::memory_order_acquire));
 
-    subscriber.unlock();
+    capture.reset();
     killer.join();
 
     EXPECT_TRUE(dieReturned.load(std::memory_order_acquire));
-    EXPECT_EQ(subscriber.tryLock(), Verdict::DEAD);
+    EXPECT_FALSE(storage->operator->()->isAlive());
 }
 
 TEST(Subscriber, DieIsIdempotent) {
-    Counter      counter;
-    Subscriber<> subscriber{&counter, &countProcess};
+    Counter counter;
+    auto    storage = Subscriber<>::create(&counter, &countProcess, nullptr);
+    ASSERT_TRUE(storage.has_value());
 
-    subscriber.die();
-    subscriber.die();
+    storage->operator->()->die();
+    storage->operator->()->die();
 
-    EXPECT_FALSE(subscriber.isAlive());
-    EXPECT_EQ(subscriber.tryLock(), Verdict::DEAD);
+    EXPECT_FALSE(storage->operator->()->isAlive());
 }
 
-TEST(Subscriber, DispatchRunsCallbackUnderLock) {
-    Counter      counter;
-    Subscriber<> subscriber{&counter, &countProcess};
+TEST(Subscriber, ProcessRunsCallbackUnderCapture) {
+    Counter counter;
+    auto    storage = Subscriber<>::create(&counter, &countProcess, nullptr);
+    ASSERT_TRUE(storage.has_value());
 
-    EXPECT_EQ(subscriber.dispatch(EventId{1u}, ebe::impl::Payload{}), Result::COMPLETE);
-    EXPECT_EQ(counter.calls.load(), 1);
+    auto capture = storage->operator->()->tryCaptureWrite();
+    ASSERT_TRUE(capture.has_value());
 
-    EXPECT_EQ(subscriber.dispatch(EventId{2u}, ebe::impl::Payload{}), Result::COMPLETE);
+    EXPECT_EQ(capture->process(EventId{1u}, ebe::impl::Payload{}), Result::COMPLETE);
+    EXPECT_EQ(capture->process(EventId{2u}, ebe::impl::Payload{}), Result::COMPLETE);
     EXPECT_EQ(counter.calls.load(), 2);
 }
 
-TEST(Subscriber, DispatchReportsBusyWhenLocked) {
-    Counter      counter;
-    Subscriber<> subscriber{&counter, &countProcess};
+TEST(Subscriber, ProcessReturnsRejectedForNullCallback) {
+    Counter counter;
+    auto    storage = Subscriber<>::create(&counter, nullptr, nullptr);
+    ASSERT_TRUE(storage.has_value());
 
-    ASSERT_EQ(subscriber.tryLock(), Verdict::SUCCESS);
-    EXPECT_FALSE(subscriber.dispatch(EventId{1u}, ebe::impl::Payload{}).has_value());
-    EXPECT_EQ(counter.calls.load(), 0);
-    subscriber.unlock();
+    auto capture = storage->operator->()->tryCaptureWrite();
+    ASSERT_TRUE(capture.has_value());
+    EXPECT_EQ(capture->process(EventId{1u}, ebe::impl::Payload{}), Result::REJECTED);
 }
 
-TEST(Subscriber, DispatchReportsDeadAfterMarkDead) {
-    Counter      counter;
-    Subscriber<> subscriber{&counter, &countProcess};
+TEST(Subscriber, ProcessReleasesCaptureWhenCallbackThrows) {
+    Counter counter;
+    auto    storage = Subscriber<>::create(&counter, &throwingProcess, nullptr);
+    ASSERT_TRUE(storage.has_value());
 
-    subscriber.markDead();
+    auto capture = storage->operator->()->tryCaptureWrite();
+    ASSERT_TRUE(capture.has_value());
+    EXPECT_THROW(static_cast<void>(capture->process(EventId{1u}, ebe::impl::Payload{})), std::runtime_error);
+    capture.reset();
 
-    EXPECT_FALSE(subscriber.dispatch(EventId{1u}, ebe::impl::Payload{}).has_value());
-    EXPECT_EQ(counter.calls.load(), 0);
+    EXPECT_TRUE(storage->operator->()->tryCaptureWrite().has_value());
 }
 
-TEST(Subscriber, DispatchReleasesLockWhenCallbackThrows) {
-    Counter      counter;
-    Subscriber<> subscriber{&counter, &throwingProcess};
+TEST(Subscriber, UnsubscribeResultIsPropagated) {
+    Counter counter;
+    auto    storage = Subscriber<>::create(&counter, &unsubscribeProcess, nullptr);
+    ASSERT_TRUE(storage.has_value());
 
-    EXPECT_THROW(static_cast<void>(subscriber.dispatch(EventId{1u}, ebe::impl::Payload{})), std::runtime_error);
-
-    // The RAII guard must have released the lock.
-    EXPECT_EQ(subscriber.tryLock(), Verdict::SUCCESS);
-    subscriber.unlock();
+    auto capture = storage->operator->()->tryCaptureWrite();
+    ASSERT_TRUE(capture.has_value());
+    EXPECT_EQ(capture->process(EventId{1u}, ebe::impl::Payload{}), Result::UNSUBSCRIBE);
 }
 
-TEST(Subscriber, LockPublishesWritesToNextHolder) {
-    Counter      counter;
-    Subscriber<> subscriber{&counter, &countProcess};
-    int          shared = 0;  // deliberately non-atomic: the lock must order the accesses
+TEST(Subscriber, OnDestroyRunsExactlyOnce) {
+    std::atomic<int> destroyed{0};
+    const auto       onDestroy = [](void* p) { static_cast<std::atomic<int>*>(p)->fetch_add(1); };
 
-    for (int i = 1; i <= 10000; ++i) {
-        ASSERT_EQ(subscriber.tryLock(), Verdict::SUCCESS);
-        shared = i;
-        subscriber.unlock();
+    {
+        auto storage = Subscriber<>::create(&destroyed, nullptr, onDestroy);
+        ASSERT_TRUE(storage.has_value());
+        auto shared = storage->share();
+        EXPECT_EQ(destroyed.load(), 0);
+    }
 
-        ASSERT_EQ(subscriber.tryLock(), Verdict::SUCCESS);
-        EXPECT_EQ(shared, i);
-        subscriber.unlock();
+    EXPECT_EQ(destroyed.load(), 1);
+}
+
+TEST(Subscriber, StorageShareKeepsStateAlive) {
+    Counter counter;
+    auto    storage = Subscriber<>::create(&counter, &countProcess, nullptr);
+    ASSERT_TRUE(storage.has_value());
+
+    {
+        auto shared = storage->share();
+        storage.reset();
+
+        EXPECT_TRUE(shared->isAlive());
     }
 }
 
-TEST(Subscriber, ConcurrentTryLockNeverOverlaps) {
-    Counter      counter;
-    Subscriber<> subscriber{&counter, &countProcess};
+TEST(Subscriber, ConcurrentTryCaptureWriteNeverOverlaps) {
+    Counter counter;
+    auto    storage = Subscriber<>::create(&counter, &countProcess, nullptr);
+    ASSERT_TRUE(storage.has_value());
 
     std::atomic<int>  holders{0};
     std::atomic<int>  overlaps{0};
@@ -174,14 +194,14 @@ TEST(Subscriber, ConcurrentTryLockNeverOverlaps) {
     for (int t = 0; t < 4; ++t) {
         workers.emplace_back([&] {
             while (not stop.load(std::memory_order_relaxed)) {
-                if (subscriber.tryLock() != Verdict::SUCCESS) {
+                auto capture = storage->operator->()->tryCaptureWrite();
+                if (not capture.has_value()) {
                     continue;
                 }
                 if (holders.fetch_add(1, std::memory_order_acq_rel) != 0) {
                     overlaps.fetch_add(1, std::memory_order_relaxed);
                 }
                 holders.fetch_sub(1, std::memory_order_acq_rel);
-                subscriber.unlock();
             }
         });
     }
@@ -196,8 +216,9 @@ TEST(Subscriber, ConcurrentTryLockNeverOverlaps) {
 }
 
 TEST(Subscriber, DieTerminatesUnderContention) {
-    Counter      counter;
-    Subscriber<> subscriber{&counter, &countProcess};
+    Counter counter;
+    auto    storage = Subscriber<>::create(&counter, &countProcess, nullptr);
+    ASSERT_TRUE(storage.has_value());
 
     std::atomic<bool> stop{false};
 
@@ -205,8 +226,9 @@ TEST(Subscriber, DieTerminatesUnderContention) {
     for (int t = 0; t < 4; ++t) {
         workers.emplace_back([&] {
             while (not stop.load(std::memory_order_relaxed)) {
-                if (subscriber.tryLock() == Verdict::SUCCESS) {
-                    subscriber.unlock();
+                auto capture = storage->operator->()->tryCaptureWrite();
+                if (capture.has_value()) {
+                    capture.reset();
                 }
             }
         });
@@ -216,7 +238,7 @@ TEST(Subscriber, DieTerminatesUnderContention) {
 
     std::atomic<bool> dieReturned{false};
     std::thread       killer([&] {
-        subscriber.die();
+        storage->operator->()->die();
         dieReturned.store(true, std::memory_order_release);
     });
 
@@ -226,8 +248,8 @@ TEST(Subscriber, DieTerminatesUnderContention) {
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
 
-    // Once die() has returned the state is permanently dead.
-    EXPECT_EQ(subscriber.tryLock(), Verdict::DEAD);
+    EXPECT_FALSE(storage->operator->()->isAlive());
+    EXPECT_FALSE(storage->operator->()->tryCaptureWrite().has_value());
 
     stop.store(true, std::memory_order_relaxed);
     for (auto& worker : workers) {
@@ -237,14 +259,15 @@ TEST(Subscriber, DieTerminatesUnderContention) {
 }
 
 TEST(Subscriber, ConcurrentDieCallsAllReturn) {
-    Counter      counter;
-    Subscriber<> subscriber{&counter, &countProcess};
+    Counter counter;
+    auto    storage = Subscriber<>::create(&counter, &countProcess, nullptr);
+    ASSERT_TRUE(storage.has_value());
 
     std::atomic<int>         returned{0};
     std::vector<std::thread> killers;
     for (int t = 0; t < 4; ++t) {
         killers.emplace_back([&] {
-            subscriber.die();
+            storage->operator->()->die();
             returned.fetch_add(1, std::memory_order_relaxed);
         });
     }
@@ -253,7 +276,7 @@ TEST(Subscriber, ConcurrentDieCallsAllReturn) {
     }
 
     EXPECT_EQ(returned.load(), 4);
-    EXPECT_EQ(subscriber.tryLock(), Verdict::DEAD);
+    EXPECT_FALSE(storage->operator->()->isAlive());
 }
 
 }  // namespace

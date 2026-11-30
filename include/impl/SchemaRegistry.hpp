@@ -174,6 +174,18 @@ public:
                schema_canonical::canonicalize(*rhsIt->second.binarySchema);
     }
 
+    /// @return the first schema whose canonical content hash equals `fingerprint`, or std::nullopt.
+    [[nodiscard]] std::optional<::SchemaId> findByFingerprint(std::uint64_t fingerprint) const {
+        std::lock_guard lg{mutex_};
+
+        for (const auto& [id, descriptor] : id2desc) {
+            if (descriptor.fingerprint == fingerprint) {
+                return id;
+            }
+        }
+        return std::nullopt;
+    }
+
     [[nodiscard]] bool contains(::SchemaId schema) const {
         std::lock_guard lg{mutex_};
         return id2desc.contains(schema);

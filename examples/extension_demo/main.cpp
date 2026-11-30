@@ -210,12 +210,9 @@ int main() {
         worker.join();
     }
 
-    uint64_t pending = 0;
-    ebe_pending_count(bus, &pending);
-
-    const bool success = doneFlag.done.load(std::memory_order_acquire) and pending == 0;
+    const bool success = doneFlag.done.load(std::memory_order_acquire);
     if (not success) {
-        std::cerr << "demo did not finish: done=" << doneFlag.done.load() << " pending=" << pending << '\n';
+        std::cerr << "demo did not finish: done=" << doneFlag.done.load() << '\n';
     }
 
     ebe_bus_destroy(bus);

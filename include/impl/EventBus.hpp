@@ -7,13 +7,17 @@
 #include "SchemaRegistry.hpp"
 #include "StringRegistry.hpp"
 #include "Subscriber.hpp"
+#include "SubscriberRecord.hpp"
 #include "SubscriberRegistry.hpp"
 #include "SubscriberRoutes.hpp"
 
+#include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <deque>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -21,6 +25,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -29,58 +34,59 @@ namespace ebe::impl {
 
 /// Aggregated outcome of EventBus::publish().
 struct PublishReport {
-    std::size_t queued{0};    ///< Entries appended to the queue.
-    std::size_t dropped{0};   ///< Entries lost because the queue was full.
-    std::size_t rejected{0};  ///< Entries rejected before they reached the queue.
+    std::size_t queued{0};    ///< Entries appended to a subscriber mailbox.
+    std::size_t skipped{0};   ///< Routes that disappeared before the entry was queued.
+    std::size_t rejected{0};  ///< Entries rejected because the payload is invalid.
 
     [[nodiscard]] constexpr bool ok() const noexcept {
-        return dropped == 0 and rejected == 0;
+        return skipped == 0 and rejected == 0;
     }
 
     [[nodiscard]] constexpr std::size_t total() const noexcept {
-        return queued + dropped + rejected;
+        return queued + skipped + rejected;
     }
 };
 
-/// Aggregated outcome of EventBus::executeAll().
-struct DispatchReport {
-    std::size_t completed{0};  ///< Subscribers that returned Result::COMPLETE.
-    std::size_t rejected{0};   ///< Subscribers that returned Result::REJECTED or disappeared.
+/// Aggregated outcome of EventBus::executeNext().
+struct BatchReport {
+    std::size_t processed{0};     ///< Subscribers that returned Result::COMPLETE.
+    std::size_t rejected{0};      ///< Subscribers that returned Result::REJECTED.
+    std::size_t unsubscribed{0};  ///< Subscribers that returned Result::UNSUBSCRIBE.
+    std::size_t skipped{0};       ///< Entries dropped because the route or subscriber disappeared.
 
     [[nodiscard]] constexpr bool ok() const noexcept {
         return rejected == 0;
     }
 
     [[nodiscard]] constexpr std::size_t total() const noexcept {
-        return completed + rejected;
+        return processed + rejected + unsubscribed + skipped;
     }
 };
 
-/// Event bus: registration, routing and a bounded deferred-delivery queue.
+/// Per-worker scratch state. The caller owns one context per worker thread and passes it to
+/// executeNext(); the batch buffer is reused across calls to avoid reallocating.
+struct WorkerContext {
+    std::deque<PublishData> batch;
+};
+
+/// Event bus: registration, routing and per-subscriber deferred-delivery mailboxes.
 ///
-/// The bus is the composition root for the individual registries. It owns the string, module, event name,
-/// schema, event, subscriber and routing registries and serialises the operations that span more than one of
-/// them with a single mutex. The registries that are safe to use on their own (StringRegistry, ModuleRegistry,
-/// SubscriberRegistry, SubscriberRoutes) keep their own locks.
+/// The bus is the composition root for the individual registries. It owns the string, module,
+/// event name, schema, event, subscriber and routing registries.
 ///
-/// Events are identified by the triple (module, event name, internal id). The name-based overloads are
-/// convenience wrappers that use a reserved module and internal id, so a caller that does not need modules can
-/// keep using plain event names.
+/// Events are identified by the triple (module, event name, internal id). The name-based overloads
+/// are convenience wrappers that use a reserved module and internal id, so a caller that does not
+/// need modules can keep using plain event names.
 ///
-/// Payload storage: payloads up to INLINE_PAYLOAD_CAPACITY bytes are copied into the queue slot itself, so the
-/// common small event costs no heap allocation and the consumer reads the bytes from the same cache line as the
-/// queue entry. Larger payloads are copied once into a shared, immutable buffer that every subscriber entry
-/// references, so a fan-out never duplicates a large payload. Callers that already own such a buffer can pass it
-/// to the shared_ptr overload of publish() and skip the copy entirely.
-///
-/// The queue is bounded (4096 entries). publish() never blocks: when the queue is full the affected entries are
-/// counted in PublishReport::dropped.
+/// Delivery is per subscriber: publish() appends to the subscriber's mailbox and wakes a worker
+/// through the injection queue. executeNext() drains one subscriber's mailbox under its write
+/// capture. The caller drives the workers; the bus owns no threads.
 class EventBus {
 public:
     /// Snapshot of a registered event.
     ///
-    /// `schemaId` is kept for source compatibility with the previous API. Events no longer carry a schema:
-    /// schema validation was removed from the bus, so the field is always std::nullopt.
+    /// `schemaId` is kept for source compatibility with the previous API. Events no longer carry a
+    /// schema: schema validation was removed from the bus, so the field is always std::nullopt.
     struct EventDescriptor {
         EventId                 id{};
         std::optional<SchemaId> schemaId;
@@ -111,11 +117,6 @@ public:
 
     // --- strings -----------------------------------------------------------------------------------
 
-    /// Interns `str` and returns its handle.
-    ///
-    /// Idempotent: registering an already interned string returns the existing handle.
-    ///
-    /// @return std::nullopt if `str` is empty or the identifier space is exhausted.
     [[nodiscard]] std::optional<StringId> internString(std::string_view str) {
         const auto result = strings_.intern(str);
         if (not result.has_value()) {
@@ -134,9 +135,6 @@ public:
 
     // --- modules -----------------------------------------------------------------------------------
 
-    /// Registers a module under an already interned name.
-    ///
-    /// @return std::nullopt if `name` is not a registered string or the module is already registered.
     [[nodiscard]] std::optional<ModuleId> registerModule(StringId name) {
         if (not strings_.contains(name)) {
             return std::nullopt;
@@ -144,26 +142,15 @@ public:
         return modules_.intern(name);
     }
 
-    /// Removes a module.
-    ///
-    /// @return false if the module is unknown or an event is still registered in it. Unregister the events
-    ///         first with unregisterEvent().
-    [[nodiscard]] bool unregisterModule(ModuleId module) {
-        std::lock_guard lg{mutex_};
-
-        if (const auto it = moduleEventCounts_.find(module); it != moduleEventCounts_.end() and it->second != 0) {
-            return false;
-        }
-        return modules_.release(module).has_value();
+    [[nodiscard]] std::optional<StringId> unregisterModule(ModuleId module) {
+        return modules_.release(module);
     }
 
     [[nodiscard]] std::optional<ModuleId> findModule(StringId name) const {
-        std::lock_guard lg{mutex_};
         return modules_.find(name);
     }
 
     [[nodiscard]] std::size_t moduleCount() const {
-        std::lock_guard lg{mutex_};
         return modules_.size();
     }
 
@@ -172,63 +159,38 @@ public:
     [[nodiscard]] std::optional<SchemaId> registerSchema(ModuleId                      module,
                                                          StringId                      name,
                                                          std::span<const std::uint8_t> binarySchema) {
-        std::lock_guard lg{mutex_};
-
-        const auto schema = schemas_.add(module, name, binarySchema);
-        if (schema.has_value()) {
-            if (const auto descriptor = schemas_.describe(*schema); descriptor.has_value()) {
-                schemaByFingerprint_.emplace(descriptor->fingerprint, *schema);
-            }
-        }
-        return schema;
+        return schemas_.add(module, name, binarySchema);
     }
 
-    [[nodiscard]] bool unregisterSchema(SchemaId schema) {
-        std::lock_guard lg{mutex_};
-
-        const auto descriptor = schemas_.release(schema);
-        if (not descriptor.has_value()) {
-            return false;
-        }
-
-        const auto [first, last] = schemaByFingerprint_.equal_range(descriptor->fingerprint);
-        for (auto it = first; it != last; ++it) {
-            if (it->second == schema) {
-                schemaByFingerprint_.erase(it);
-                break;
-            }
-        }
-        return true;
+    [[nodiscard]] std::optional<SchemaDescriptor> unregisterSchema(SchemaId schema) {
+        return schemas_.release(schema);
     }
 
     [[nodiscard]] std::optional<SchemaId> findSchema(ModuleId module, StringId name) const {
-        std::lock_guard lg{mutex_};
         return schemas_.find(module, name);
     }
 
-    [[nodiscard]] std::vector<StringId> schemaNames(ModuleId module) const {
-        std::lock_guard lg{mutex_};
+    [[nodiscard]] std::vector<StringId> moduleSchemaNames(ModuleId module) const {
         return schemas_.listSchemaNames(module);
     }
 
-    [[nodiscard]] std::optional<SchemaId> findSchemaByFingerprint(std::uint64_t fingerprint) const {
-        std::lock_guard lg{mutex_};
-
-        const auto it = schemaByFingerprint_.find(fingerprint);
-        if (it == schemaByFingerprint_.end()) {
-            return std::nullopt;
-        }
-        return it->second;
-    }
-
     [[nodiscard]] std::optional<SchemaDescriptor> describeSchema(SchemaId schema) const {
-        std::lock_guard lg{mutex_};
         return schemas_.describe(schema);
     }
 
-    [[nodiscard]] std::optional<std::uint64_t> schemaFingerprint(SchemaId schema) const {
-        std::lock_guard lg{mutex_};
+    [[nodiscard]] std::optional<bool> schemasEqual(SchemaId lhs, SchemaId rhs) const {
+        return schemas_.equal(lhs, rhs);
+    }
 
+    [[nodiscard]] bool containsSchema(SchemaId schema) const {
+        return schemas_.contains(schema);
+    }
+
+    [[nodiscard]] std::size_t schemaCount() const {
+        return schemas_.size();
+    }
+
+    [[nodiscard]] std::optional<std::uint64_t> schemaFingerprint(SchemaId schema) const {
         const auto descriptor = schemas_.describe(schema);
         if (not descriptor.has_value()) {
             return std::nullopt;
@@ -236,73 +198,36 @@ public:
         return descriptor->fingerprint;
     }
 
-    /// The bytes stay valid while the schema is registered and has not been released.
-    [[nodiscard]] std::optional<std::span<const std::uint8_t>> schemaBinary(SchemaId schema) const {
-        std::lock_guard lg{mutex_};
-
-        const auto descriptor = schemas_.describe(schema);
-        if (not descriptor.has_value() or descriptor->binarySchema == nullptr) {
-            return std::nullopt;
-        }
-        return std::span<const std::uint8_t>{*descriptor->binarySchema};
-    }
-
-    [[nodiscard]] std::optional<bool> schemasEqual(SchemaId lhs, SchemaId rhs) const {
-        std::lock_guard lg{mutex_};
-        return schemas_.equal(lhs, rhs);
-    }
-
-    [[nodiscard]] bool containsSchema(SchemaId schema) const {
-        std::lock_guard lg{mutex_};
-        return schemas_.contains(schema);
-    }
-
-    [[nodiscard]] std::size_t schemaCount() const {
-        std::lock_guard lg{mutex_};
-        return schemas_.size();
+    [[nodiscard]] std::optional<SchemaId> findSchemaByFingerprint(std::uint64_t fingerprint) const {
+        return schemas_.findByFingerprint(fingerprint);
     }
 
     // --- events ------------------------------------------------------------------------------------
 
-    /// Registers an event identified by (module, name, internalId).
-    ///
-    /// `name` must already be interned with registerString().
-    ///
-    /// @return std::nullopt if `name` is not a registered string, the triple is already registered, or the
-    ///         identifier space is exhausted.
     [[nodiscard]] std::optional<EventId> registerEvent(ModuleId module, StringId name, EventInternalId internalId) {
-        std::lock_guard lg{mutex_};
-        return registerEventLocked(module, name, internalId);
+        if (not strings_.contains(name)) {
+            return std::nullopt;
+        }
+
+        return events_.add(module, name, internalId);
     }
 
-    /// Removes the event and every subscription that references it.
     [[nodiscard]] bool unregisterEvent(EventId event) {
-        std::lock_guard lg{mutex_};
-
         const auto descriptor = events_.release(event);
         if (not descriptor.has_value()) {
             return false;
         }
 
         routes_.removeEvent(event);
-
-        if (const auto moduleIt = moduleEventCounts_.find(descriptor->moduleId); moduleIt != moduleEventCounts_.end()) {
-            if (--moduleIt->second == 0) {
-                moduleEventCounts_.erase(moduleIt);
-            }
-        }
-
+        routesVersion_.fetch_add(1, std::memory_order_release);
         return true;
     }
 
     [[nodiscard]] std::optional<EventId> findEvent(ModuleId module, StringId name, EventInternalId internalId) const {
-        std::lock_guard lg{mutex_};
         return events_.find(module, name, internalId);
     }
 
     [[nodiscard]] std::optional<EventDescriptor> describe(EventId event) const {
-        std::lock_guard lg{mutex_};
-
         const auto descriptor = events_.describe(event);
         if (not descriptor.has_value()) {
             return std::nullopt;
@@ -318,94 +243,107 @@ public:
     }
 
     /// @return the names of the events registered in `module`.
-    [[nodiscard]] std::vector<StringId> eventNames(ModuleId module) const {
+    [[nodiscard]] std::vector<StringId> moduleEventNames(ModuleId module) const {
         return events_.listEventNames(module);
     }
 
+    /// Compatibility alias for the previous name of moduleEventNames().
+    [[nodiscard]] std::vector<StringId> eventNames(ModuleId module) const {
+        return moduleEventNames(module);
+    }
+
     [[nodiscard]] std::size_t eventCount() const {
-        std::lock_guard lg{mutex_};
         return events_.size();
     }
 
     // --- subscribers -------------------------------------------------------------------------------
 
-    [[nodiscard]] std::optional<SubscriberId> registerSubscriber(void* object, SubscriberProcessFn process) {
-        return subscribers_.add(object, process);
+    [[nodiscard]] std::optional<SubscriberId> registerSubscriber(void*                     userData,
+                                                                 SubscriberProcessFn       process,
+                                                                 Subscriber<>::OnDestroyFn onDestroy = nullptr) {
+        return subscribers_.add(userData, process, onDestroy);
     }
 
-    /// Removes the subscriber and every subscription that references it.
-    ///
-    /// Blocks until no callback is running, so the caller may destroy the subscriber's `object` once this
-    /// returns.
     [[nodiscard]] bool unregisterSubscriber(SubscriberId subscriber) {
         if (not subscribers_.remove(subscriber)) {
             return false;
         }
         routes_.removeSubscriber(subscriber);
+        routesVersion_.fetch_add(1, std::memory_order_release);
         return true;
     }
 
     [[nodiscard]] bool subscribe(EventId event, SubscriberId subscriber) {
-        std::lock_guard lg{mutex_};
-
         if (not events_.describe(event).has_value()) {
             return false;
         }
-        if (not subscribers_.contains(subscriber)) {
+        auto record = subscribers_.find(subscriber);
+        if (record == nullptr) {
             return false;
         }
-        return routes_.subscribe(event, subscriber);
+        if (not routes_.subscribe(event, subscriber, std::move(record))) {
+            return false;
+        }
+        routesVersion_.fetch_add(1, std::memory_order_release);
+        return true;
     }
 
     [[nodiscard]] bool unsubscribe(EventId event, SubscriberId subscriber) {
-        std::lock_guard lg{mutex_};
-
         if (not events_.describe(event).has_value()) {
             return false;
         }
-        return routes_.unsubscribe(event, subscriber);
+        if (not routes_.unsubscribe(event, subscriber)) {
+            return false;
+        }
+        routesVersion_.fetch_add(1, std::memory_order_release);
+        return true;
     }
 
     // --- publishing --------------------------------------------------------------------------------
 
-    /// Copies `payload` once and appends one queue entry per subscriber of `event`.
+    /// Copies `payload` once and appends one mailbox entry per subscriber of `event`.
     ///
     /// @return std::nullopt if the event is unknown; otherwise the per-subscriber outcome.
     [[nodiscard]] std::optional<PublishReport> publish(EventId event, Payload payload) {
-        const auto subscriberIds = subscribersOf(event);
-        if (not subscriberIds.has_value()) {
-            return std::nullopt;
-        }
-
+        const auto*   routes = routesSnapshot(event);
         PublishReport report;
-        if (subscriberIds->empty()) {
+        if (routes == nullptr or routes->empty()) {
+            // No routes: distinguish an unknown event from a registered event without subscribers.
+            if (not events_.describe(event).has_value()) {
+                return std::nullopt;
+            }
             return report;
         }
 
         if (payload.data == nullptr and payload.size != 0) {
-            report.rejected = subscriberIds->size();
+            report.rejected = routes->size();
             return report;
         }
 
-        // Large payloads are copied once and shared by every subscriber entry; small ones are copied into each
-        // slot below, which is cheaper than a heap allocation plus a pointer chase on the consumer side.
+        // Large payloads are copied once and shared by every subscriber entry; small ones are
+        // copied into each slot, which is cheaper than a heap allocation plus a pointer chase.
         std::shared_ptr<const std::vector<std::uint8_t>> sharedBuffer;
-        if (payload.size > INLINE_PAYLOAD_CAPACITY) {
+        if (payload.size > PublishData::INLINE_PAYLOAD_CAPACITY) {
             sharedBuffer = std::make_shared<const std::vector<std::uint8_t>>(payload.data, payload.data + payload.size);
         }
 
-        for (const auto subscriber : *subscriberIds) {
-            const auto state = subscribers_.describe(subscriber);
-            if (state == nullptr) {
-                ++report.rejected;
+        for (const auto& route : *routes) {
+            if (route->dead.load(std::memory_order_acquire)) {
+                ++report.skipped;
+                continue;
+            }
+
+            auto record = route->record.lock();
+            if (record == nullptr or not record->storage->isAlive()) {
+                ++report.skipped;
                 continue;
             }
 
             PublishData entry;
             entry.event = event;
-            entry.state = state;
+            entry.route = route;
             entry.size  = payload.size;
-            if (payload.size <= INLINE_PAYLOAD_CAPACITY) {
+            if (payload.size <= PublishData::INLINE_PAYLOAD_CAPACITY) {
                 if (payload.size != 0) {
                     std::memcpy(entry.inlineData.data(), payload.data, payload.size);
                 }
@@ -413,12 +351,16 @@ public:
                 entry.heap = sharedBuffer;
             }
 
-            // A consumer may pop the entry as soon as tryPush() returns.
-            if (not eventQueue_.tryPush(std::move(entry))) {
-                ++report.dropped;
-                continue;
+            {
+                std::lock_guard lg{record->mailbox.mutex};
+                record->mailbox.queue.push_back(std::move(entry));
             }
             ++report.queued;
+
+            if (not record->queued.load(std::memory_order_relaxed) and
+                not record->queued.exchange(true, std::memory_order_acq_rel)) {
+                pushInjection(std::move(record));
+            }
         }
 
         return report;
@@ -426,100 +368,106 @@ public:
 
     /// Publishes an already immutable, shared payload without copying it.
     ///
-    /// The queue entries share ownership of `payload`, so the bytes stay alive until the last subscriber has
-    /// been dispatched. Use this overload for large payloads the caller already owns through a shared handle
-    /// (see ebe_message in the C API).
-    ///
     /// @return std::nullopt if the event is unknown; otherwise the per-subscriber outcome.
     [[nodiscard]] std::optional<PublishReport> publish(EventId                                          event,
                                                        std::shared_ptr<const std::vector<std::uint8_t>> payload) {
-        const auto subscriberIds = subscribersOf(event);
-        if (not subscriberIds.has_value()) {
-            return std::nullopt;
-        }
-
+        const auto*   routes = routesSnapshot(event);
         PublishReport report;
-        if (subscriberIds->empty()) {
+        if (routes == nullptr or routes->empty()) {
+            // No routes: distinguish an unknown event from a registered event without subscribers.
+            if (not events_.describe(event).has_value()) {
+                return std::nullopt;
+            }
             return report;
         }
 
         const auto size = payload ? payload->size() : 0;
         if (size > std::numeric_limits<std::uint32_t>::max()) {
-            report.rejected = subscriberIds->size();
+            report.rejected = routes->size();
             return report;
         }
 
-        for (const auto subscriber : *subscriberIds) {
-            const auto state = subscribers_.describe(subscriber);
-            if (state == nullptr) {
-                ++report.rejected;
+        for (const auto& route : *routes) {
+            if (route->dead.load(std::memory_order_acquire)) {
+                ++report.skipped;
+                continue;
+            }
+
+            auto record = route->record.lock();
+            if (record == nullptr or not record->storage->isAlive()) {
+                ++report.skipped;
                 continue;
             }
 
             PublishData entry;
             entry.event = event;
-            entry.state = state;
+            entry.route = route;
             entry.size  = static_cast<std::uint32_t>(size);
             entry.heap  = payload;
 
-            // A consumer may pop the entry as soon as tryPush() returns.
-            if (not eventQueue_.tryPush(std::move(entry))) {
-                ++report.dropped;
-                continue;
+            {
+                std::lock_guard lg{record->mailbox.mutex};
+                record->mailbox.queue.push_back(std::move(entry));
             }
             ++report.queued;
+
+            if (not record->queued.load(std::memory_order_relaxed) and
+                not record->queued.exchange(true, std::memory_order_acq_rel)) {
+                pushInjection(std::move(record));
+            }
         }
 
         return report;
     }
 
-    /// Processes exactly one queue entry.
-    ///
-    /// Safe to call from several worker threads at once: each call pops a different entry.
-    ///
-    /// @return the subscriber result, or std::nullopt if the queue is empty.
-    [[nodiscard]] std::optional<Result> executeNext() {
-        auto entry = eventQueue_.tryPop();
-        if (not entry.has_value()) {
-            return std::nullopt;
-        }
+    // --- execution ---------------------------------------------------------------------------------
 
-        // Keep the Subscriber alive for the whole callback: the entry owns a shared_ptr, so a concurrent
-        // unregisterSubscriber() cannot destroy it under us.
-        const auto state = entry->state;
-        if (state == nullptr) {
-            return Result::REJECTED;
+    /// Processes one subscriber's mailbox.
+    ///
+    /// Pops a record from the injection queue, takes its write capture, swaps the pending batch out
+    /// of the mailbox and runs the callbacks. The batch is bounded by a time slice; the unprocessed
+    /// tail is swapped back to the front of the mailbox so per-subscriber FIFO is preserved.
+    ///
+    /// @return the batch outcome; an empty report means there was no work (or the subscriber was
+    ///         busy and the record was put back).
+    [[nodiscard]] BatchReport executeNext(WorkerContext& ctx) {
+        auto record = popInjection();
+        if (record == nullptr) {
+            return {};
         }
-
-        const auto payload =
-            entry->size == 0 ? Payload{} : Payload{entry->data(), static_cast<std::uint32_t>(entry->size)};
-        return state->dispatch(entry->event, payload).value_or(Result::REJECTED);
+        return executeRecord(std::move(record), ctx);
     }
 
-    /// Drains the queue, processing every entry.
-    [[nodiscard]] DispatchReport executeAll() {
-        DispatchReport total;
+    /// Drains the injection queue and every mailbox. Intended for single-threaded use.
+    [[nodiscard]] BatchReport executeAll() {
+        WorkerContext ctx;
+        BatchReport   total;
 
-        while (const auto result = executeNext()) {
-            if (*result == Result::COMPLETE) {
-                ++total.completed;
-            } else {
-                ++total.rejected;
+        for (;;) {
+            auto record = popInjection();
+            if (record == nullptr) {
+                break;
             }
+
+            const auto report = executeRecord(std::move(record), ctx);
+            if (report.total() == 0) {
+                // The record was dead or busy; it was dropped or put back. Yield and retry.
+                std::this_thread::yield();
+                continue;
+            }
+            total.processed    += report.processed;
+            total.rejected     += report.rejected;
+            total.unsubscribed += report.unsubscribed;
+            total.skipped      += report.skipped;
         }
 
         return total;
     }
 
-    /// @return the number of entries currently waiting in the queue.
-    [[nodiscard]] std::size_t pendingCount() const noexcept {
-        return eventQueue_.size();
-    }
 
     // --- introspection -----------------------------------------------------------------------------
 
     [[nodiscard]] bool hasEvent(EventId event) const {
-        std::lock_guard lg{mutex_};
         return events_.describe(event).has_value();
     }
 
@@ -532,70 +480,233 @@ public:
     }
 
 private:
-    /// Caller must hold `mutex_`.
-    [[nodiscard]] std::optional<EventId> registerEventLocked(ModuleId        module,
-                                                             StringId        name,
-                                                             EventInternalId internalId) {
-        if (not strings_.name(name).has_value()) {
-            return std::nullopt;
-        }
-
-        const auto event = events_.add(module, name, internalId);
-        if (not event.has_value()) {
-            return std::nullopt;
-        }
-
-        ++moduleEventCounts_[module];
-        return event;
-    }
-
-    /// @return the subscribers of `event`, or std::nullopt if the event is unknown.
-    [[nodiscard]] std::optional<std::vector<SubscriberId>> subscribersOf(EventId event) const {
-        std::lock_guard lg{mutex_};
-
-        if (not events_.describe(event).has_value()) {
-            return std::nullopt;
-        }
-        return routes_.subscribersOf(event);
-    }
-
-    /// Payloads up to this size live in the queue slot itself. 64 bytes covers the small control messages that
-    /// dominate an event bus while keeping the slot (and therefore the whole 4096-entry queue) cache-friendly.
-    static constexpr std::size_t INLINE_PAYLOAD_CAPACITY = 64;
-
-    struct PublishData {
-        EventId                                           event{};
-        std::shared_ptr<const Subscriber<>>               state;
-        std::uint32_t                                     size{0};
-        std::array<std::uint8_t, INLINE_PAYLOAD_CAPACITY> inlineData{};
-        std::shared_ptr<const std::vector<std::uint8_t>>  heap;
-
-        /// @return the payload bytes, or nullptr for an empty payload.
-        [[nodiscard]] const std::uint8_t* data() const noexcept {
-            if (size == 0) {
-                return nullptr;
-            }
-            return heap ? heap->data() : inlineData.data();
-        }
+    /// Per-thread cache of the last route snapshot. The routing table is read-mostly: subscribe and
+    /// unsubscribe bump `routesVersion_`, so a cached snapshot is reused until the table changes.
+    struct RouteCache {
+        const EventBus*                                    owner{nullptr};
+        std::uint64_t                                      instanceId{0};
+        EventId                                            event{};
+        std::uint64_t                                      version{0};
+        std::shared_ptr<const SubscriberRoutes::RouteList> routes;
     };
 
-    mutable std::mutex mutex_;
+    /// @return the current route snapshot for `event`, or nullptr when the event has no routes.
+    ///
+    /// The returned pointer stays valid until the next call on the same thread, because the cache
+    /// owns the snapshot. publish() calls this once and iterates the result.
+    [[nodiscard]] const SubscriberRoutes::RouteList* routesSnapshot(EventId event) const {
+        thread_local RouteCache cache;
+
+        const auto version = routesVersion_.load(std::memory_order_acquire);
+        if (cache.owner == this and cache.instanceId == instanceId_ and cache.event == event and
+            cache.version == version) {
+            return cache.routes.get();
+        }
+
+        auto routes = routes_.routesOf(event);
+        cache       = RouteCache{this, instanceId_, event, version, std::move(routes)};
+        return cache.routes.get();
+    }
+
+    /// Pushes a record onto the injection queue.
+    ///
+    /// The lock-free queue is the common path; the mutex-protected deque is only used when the
+    /// queue is full (more pending records than INJECTION_CAPACITY), which requires that many
+    /// subscribers to have work at the same time.
+    void pushInjection(std::shared_ptr<Record> record) {
+        if (injectionQueue_.tryPush(std::move(record))) {
+            return;
+        }
+
+        std::lock_guard lg{injectionMutex_};
+        injectionOverflow_.push_back(std::move(record));
+        overflowPending_.store(true, std::memory_order_release);
+    }
+
+    /// Pops one record, or returns nullptr when both queues are empty.
+    [[nodiscard]] std::shared_ptr<Record> popInjection() {
+        if (auto record = injectionQueue_.tryPop()) {
+            return std::move(*record);
+        }
+
+        if (not overflowPending_.load(std::memory_order_acquire)) {
+            return nullptr;
+        }
+
+        std::lock_guard lg{injectionMutex_};
+        if (injectionOverflow_.empty()) {
+            overflowPending_.store(false, std::memory_order_relaxed);
+            return nullptr;
+        }
+
+        auto record = std::move(injectionOverflow_.front());
+        injectionOverflow_.pop_front();
+        if (injectionOverflow_.empty()) {
+            overflowPending_.store(false, std::memory_order_relaxed);
+        }
+        return record;
+    }
+
+    /// Processes one record: takes the write capture, drains its mailbox and re-queues it.
+    [[nodiscard]] BatchReport executeRecord(std::shared_ptr<Record> record, WorkerContext& ctx) {
+        if (not record->storage->isAlive()) {
+            record->queued.store(false, std::memory_order_release);
+            return {};
+        }
+
+        auto capture = record->storage->tryCaptureWrite();
+        if (not capture.has_value()) {
+            // Busy: put the record back and let the caller yield.
+            pushInjection(std::move(record));
+            return {};
+        }
+
+        if (not record->storage->isAlive()) {
+            record->queued.store(false, std::memory_order_release);
+            return {};
+        }
+
+        ctx.batch.clear();
+        {
+            std::lock_guard lg{record->mailbox.mutex};
+            ctx.batch.swap(record->mailbox.queue);
+        }
+
+        BatchReport report;
+        if (ctx.batch.empty()) {
+            capture.reset();
+            finishBatch(std::move(record));
+            return report;
+        }
+
+        // A batch that cannot reach the first time check does not need the clock at all. This is the
+        // common case when producers fan out one event per subscriber per round.
+        const bool  checkTime  = ctx.batch.size() > TIME_CHECK_INTERVAL;
+        const auto  deadline   = checkTime ? std::chrono::steady_clock::now() + TIME_SLICE
+                                           : std::chrono::steady_clock::time_point{};
+        std::size_t sinceCheck = 0;
+        std::size_t consumed   = 0;
+        bool        timeSliced = false;
+
+        for (auto it = ctx.batch.begin(); it != ctx.batch.end(); ++it) {
+            ++consumed;
+            if (it->route->dead.load(std::memory_order_acquire)) {
+                ++report.skipped;
+                continue;
+            }
+
+            const auto payload = it->size == 0 ? Payload{} : Payload{it->data(), it->size};
+            const auto result  = capture->process(it->event, payload);
+
+            switch (result) {
+                case Result::COMPLETE:
+                    ++report.processed;
+                    break;
+                case Result::REJECTED:
+                    ++report.rejected;
+                    break;
+                case Result::UNSUBSCRIBE:
+                    ++report.unsubscribed;
+                    static_cast<void>(routes_.unsubscribe(it->event, it->route->subscriber));
+                    purgeMailbox(record, it->event);
+                    break;
+            }
+
+            if (checkTime and ++sinceCheck >= TIME_CHECK_INTERVAL) {
+                sinceCheck = 0;
+                if (it + 1 != ctx.batch.end() and std::chrono::steady_clock::now() >= deadline) {
+                    requeueRemainder(record, ctx.batch, consumed);
+                    timeSliced = true;
+                    break;
+                }
+            }
+        }
+
+        // Release the exclusive access before waking another worker. Otherwise the next worker
+        // observes a busy subscriber, bounces the record back and the workers livelock on it.
+        capture.reset();
+
+        if (timeSliced) {
+            // The remainder is already back in the mailbox; any worker may pick it up.
+            pushInjection(std::move(record));
+        } else {
+            finishBatch(std::move(record));
+        }
+
+        return report;
+    }
+
+    /// Clears `queued` and re-queues the record when the mailbox is non-empty.
+    ///
+    /// The flag is cleared while the mailbox mutex is held, so a producer that pushes after the
+    /// check observes `queued == false` and wakes the record itself. When the mailbox is non-empty
+    /// the flag stays set and the record is pushed back for any worker to pick up.
+    void finishBatch(std::shared_ptr<Record> record) {
+        bool nonEmpty = false;
+        {
+            std::lock_guard lg{record->mailbox.mutex};
+            nonEmpty = not record->mailbox.queue.empty();
+            if (not nonEmpty) {
+                record->queued.store(false, std::memory_order_release);
+            }
+        }
+
+        if (nonEmpty) {
+            pushInjection(std::move(record));
+        }
+    }
+
+    /// Removes every queued entry of `event` from the mailbox (strict one-shot).
+    void purgeMailbox(const std::shared_ptr<Record>& record, EventId event) {
+        std::lock_guard lg{record->mailbox.mutex};
+        auto&           queue = record->mailbox.queue;
+        queue.erase(std::remove_if(queue.begin(),
+                                   queue.end(),
+                                   [event](const PublishData& entry) { return entry.event == event; }),
+                    queue.end());
+    }
+
+    /// Returns the unprocessed tail of `batch` to the front of the mailbox, preserving order.
+    ///
+    /// The processed prefix is dropped and the remainder is swapped in, so the cost is proportional
+    /// to the entries processed in this slice plus the entries published while it ran, not to the
+    /// size of the remainder. Entries published during the slice are appended after the remainder.
+    void requeueRemainder(const std::shared_ptr<Record>& record, std::deque<PublishData>& batch, std::size_t consumed) {
+        std::lock_guard lg{record->mailbox.mutex};
+
+        batch.erase(batch.begin(), batch.begin() + static_cast<std::ptrdiff_t>(consumed));
+
+        std::deque<PublishData> produced;
+        produced.swap(record->mailbox.queue);
+        record->mailbox.queue.swap(batch);
+        for (auto& entry : produced) {
+            record->mailbox.queue.push_back(std::move(entry));
+        }
+    }
+
+    static constexpr auto        TIME_SLICE          = std::chrono::microseconds{500};
+    static constexpr std::size_t TIME_CHECK_INTERVAL = 64;
 
     StringRegistry strings_;
     ModuleRegistry modules_;
     SchemaRegistry schemas_;
     EventRegistry  events_;
 
-    SubscriberRegistry<> subscribers_;
-    SubscriberRoutes     routes_;
+    SubscriberRegistry subscribers_;
+    SubscriberRoutes   routes_;
 
-    std::unordered_map<ModuleId, std::size_t> moduleEventCounts_;
+    static constexpr std::size_t INJECTION_CAPACITY = 4096;
 
-    /// Canonical-content fingerprint to schema handle. Several schemas may share one fingerprint, so a lookup
-    /// returns the first handle registered for it.
-    std::unordered_multimap<std::uint64_t, SchemaId> schemaByFingerprint_;
+    inline static std::atomic<std::uint64_t> nextInstanceId_{1};
 
-    ebe::detail::MpmcQueue<PublishData, 4096> eventQueue_;
+    const std::uint64_t instanceId_{nextInstanceId_.fetch_add(1, std::memory_order_relaxed)};
+    std::atomic<std::uint64_t> routesVersion_{0};
+
+    ebe::detail::MpmcQueue<std::shared_ptr<Record>, INJECTION_CAPACITY> injectionQueue_;
+    mutable std::mutex                                                  injectionMutex_;
+    std::deque<std::shared_ptr<Record>>                                 injectionOverflow_;
+    std::atomic<bool>                                                   overflowPending_{false};
 };
 
 }  // namespace ebe::impl
+

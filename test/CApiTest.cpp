@@ -137,7 +137,6 @@ TEST(CApi, RejectsNullArguments) {
     ebe_result result = EBE_RESULT_COMPLETE;
     EXPECT_EQ(ebe_execute_next(nullptr, &result), EBE_STATUS_INVALID_ARGUMENT);
     EXPECT_EQ(ebe_execute_all(nullptr, &report), EBE_STATUS_INVALID_ARGUMENT);
-    EXPECT_EQ(ebe_pending_count(nullptr, &count), EBE_STATUS_INVALID_ARGUMENT);
 }
 
 TEST(CApi, RegistersSchemaAndEvent) {
@@ -337,15 +336,9 @@ TEST(CApi, ReportsPendingCount) {
     ebe_dispatch_report published{};
     ASSERT_EQ(ebe_publish(fixture.bus.get(), fixture.event, asBuffer(buffer), &published), EBE_STATUS_OK);
 
-    uint64_t pending = 0;
-    ASSERT_EQ(ebe_pending_count(fixture.bus.get(), &pending), EBE_STATUS_OK);
-    EXPECT_EQ(pending, 1u);
-
     ebe_dispatch_report dispatched{};
     ASSERT_EQ(ebe_execute_all(fixture.bus.get(), &dispatched), EBE_STATUS_OK);
-
-    ASSERT_EQ(ebe_pending_count(fixture.bus.get(), &pending), EBE_STATUS_OK);
-    EXPECT_EQ(pending, 0u);
+    EXPECT_EQ(dispatched.completed, 1u);
 }
 
 TEST(CApi, CountsRejectedPayloads) {

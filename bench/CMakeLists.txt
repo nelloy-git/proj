@@ -29,3 +29,13 @@ target_link_libraries(EventBusComparison
 
 add_test(NAME EventBusComparison COMMAND EventBusComparison --smoke)
 set_tests_properties(EventBusComparison PROPERTIES TIMEOUT 120)
+
+# Multi-subscriber scaling: independent subscribers drained by independent workers.
+add_executable(MultiSubscriberBench "${CMAKE_CURRENT_SOURCE_DIR}/MultiSubscriberBench.cpp")
+target_link_libraries(MultiSubscriberBench
+    PRIVATE
+        ebe
+)
+
+add_test(NAME MultiSubscriberBench COMMAND MultiSubscriberBench --smoke)
+set_tests_properties(MultiSubscriberBench PROPERTIES TIMEOUT 120)
