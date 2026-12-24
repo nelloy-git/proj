@@ -1,51 +1,47 @@
 cmake_minimum_required(VERSION 4.0)
 
-set(CMAKE_MODULE_PATH ${CMAKE_MODULE_PATH} "${CMAKE_CURRENT_LIST_DIR}/cmake/")
+project(EventBasedExecution VERSION 0.1.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 26)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+set(CMAKE_C_STANDARD 17)
+set(CMAKE_C_STANDARD_REQUIRED ON)
+set(CMAKE_C_EXTENSIONS OFF)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
-set(VERIFY_INTERFACE_HEADER_SETS ON)
 
-project(EventBasedExecution LANGUAGES C CXX)
+# The project does not use C++ modules. Disable module dependency scanning so
+# compile_commands.json stays free of GCC-only flags (-fmodules-ts,
+# -fmodule-mapper=*, -fdeps-format=*) that clangd/clang-tidy cannot parse.
+set(CMAKE_CXX_SCAN_FOR_MODULES OFF)
 
-# Third-party dependencies
-set(FLATBUFFERS_INSTALL OFF CACHE BOOL "" FORCE)
-set(FLATBUFFERS_BUILD_TESTS OFF CACHE BOOL "" FORCE)
-# Only the compiler is needed: the runtime is header-only, so nothing links libflatbuffers.
-set(FLATBUFFERS_BUILD_FLATLIB OFF CACHE BOOL "" FORCE)
-add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/3rd_party/flatbuffers" "${CMAKE_BINARY_DIR}/flatbuffers")
+option(BUILD_SHARED_LIBS "Build shared libraries instead of static ones" OFF)
+option(EBE_BUILD_TESTS "Build the test suite" ON)
+option(EBE_BUILD_EXAMPLES "Build the examples" ON)
+option(EBE_ENABLE_SANITIZERS "Enable AddressSanitizer and UndefinedBehaviorSanitizer" OFF)
 
-set(BUILD_GMOCK ON CACHE BOOL "" FORCE)
-set(INSTALL_GTEST OFF CACHE BOOL "" FORCE)
-add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/3rd_party/googletest" "${CMAKE_BINARY_DIR}/googletest")
+function(ebe_enable_warnings target)
+    target_compile_options(${target} PRIVATE -Wall -Wextra -Wpedantic -Werror)
+endfunction()
 
-# Assumed cache line size used to pad hot atomics (see include/detail/Config.hpp). Must be a power of two.
-# This is a build-time constant, not a runtime setting: it feeds alignas() and static_assert().
-set(EBE_CACHE_LINE_SIZE 64 CACHE STRING "Assumed cache line size in bytes (power of two)")
+function(ebe_enable_sanitizers target)
+    if(NOT EBE_ENABLE_SANITIZERS)
+        return()
+    endif()
+    target_compile_options(${target} PRIVATE -fsanitize=address,undefined -fno-omit-frame-pointer)
+    get_target_property(target_type ${target} TYPE)
+    if(NOT target_type STREQUAL "OBJECT_LIBRARY")
+        target_link_options(${target} PRIVATE -fsanitize=address,undefined)
+    endif()
+endfunction()
 
-# Header-only part of the library: targets that only need the headers link this instead of `ebe`.
-# The flatbuffers headers are exposed here because the core verifies payloads against a binary schema without
-# linking libflatbuffers.
-add_library(ebe_headers INTERFACE)
-target_include_directories(ebe_headers
-    INTERFACE
-        "${CMAKE_CURRENT_SOURCE_DIR}/include"
-        "${CMAKE_CURRENT_SOURCE_DIR}/3rd_party/flatbuffers/include"
-)
-target_compile_definitions(ebe_headers
-    INTERFACE
-        EBE_CACHE_LINE_SIZE=${EBE_CACHE_LINE_SIZE}
-)
-
-enable_testing()
-
-# Generate the binary schema next to the C++ headers (`*_bfbs_generated.h`). The core uses it to identify
-# schemas by content, so every schema target needs it. Set here so all subdirectories inherit the flags.
-set(FLATBUFFERS_FLATC_SCHEMA_EXTRA_ARGS "--cpp-std=C++17" "--cpp-static-reflection" "--bfbs-gen-embed")
-
-add_subdirectory(schema)
 add_subdirectory(src)
-add_subdirectory(examples)
-add_subdirectory(test)
-add_subdirectory(bench)
+
+if(EBE_BUILD_TESTS)
+    enable_testing()
+    add_subdirectory(tests)
+endif()
+
+if(EBE_BUILD_EXAMPLES)
+    add_subdirectory(examples)
+endif()

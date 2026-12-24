@@ -17,7 +17,6 @@
     {
       "name": "dev",
       "displayName": "Debug (build/)",
-      "description": "Default developer build. Keeps compile_commands.json in build/ so clangd keeps working.",
       "inherits": "base",
       "binaryDir": "${sourceDir}/build",
       "cacheVariables": {
@@ -32,6 +31,16 @@
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "RelWithDebInfo"
       }
+    },
+    {
+      "name": "dev-asan",
+      "displayName": "Debug + ASan/UBSan (build/asan)",
+      "inherits": "base",
+      "binaryDir": "${sourceDir}/build/asan",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug",
+        "EBE_ENABLE_SANITIZERS": "ON"
+      }
     }
   ],
   "buildPresets": [
@@ -40,14 +49,12 @@
       "configurePreset": "dev"
     },
     {
-      "name": "tests",
-      "displayName": "Build test binaries only",
-      "configurePreset": "dev",
-      "targets": ["Tests"]
-    },
-    {
       "name": "release",
       "configurePreset": "release"
+    },
+    {
+      "name": "dev-asan",
+      "configurePreset": "dev-asan"
     }
   ],
   "testPresets": [
@@ -56,49 +63,14 @@
       "configurePreset": "dev",
       "output": {
         "outputOnFailure": true
-      },
-      "execution": {
-        "noTestsAction": "error",
-        "stopOnFailure": false
       }
     },
     {
-      "name": "release",
-      "configurePreset": "release",
+      "name": "dev-asan",
+      "configurePreset": "dev-asan",
       "output": {
         "outputOnFailure": true
-      },
-      "execution": {
-        "noTestsAction": "error",
-        "stopOnFailure": false
       }
-    }
-  ],
-  "workflowPresets": [
-    {
-      "name": "test",
-      "displayName": "Configure + build tests + run tests",
-      "steps": [
-        { "type": "configure", "name": "dev" },
-        { "type": "build", "name": "tests" },
-        { "type": "test", "name": "dev" }
-      ]
-    },
-    {
-      "name": "dev",
-      "steps": [
-        { "type": "configure", "name": "dev" },
-        { "type": "build", "name": "dev" },
-        { "type": "test", "name": "dev" }
-      ]
-    },
-    {
-      "name": "release",
-      "steps": [
-        { "type": "configure", "name": "release" },
-        { "type": "build", "name": "release" },
-        { "type": "test", "name": "release" }
-      ]
     }
   ]
 }

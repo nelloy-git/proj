@@ -1,8 +1,0 @@
-namespace ebe.demo;
-
-table Pong {
-    value:int;
-}
-
-root_type Pong;
-file_identifier "PONG";
