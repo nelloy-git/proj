@@ -15,10 +15,8 @@
 
 namespace ebe::impl {
 
-/// Interns (module, event name, internal id) triples into dense `EventId`s.
-///
-/// This is a plain data structure: it performs no locking. Callers that share an instance between
-/// threads must serialize access themselves.
+/// Interns (module, event name, internal id) triples into dense EventIds.
+/// Plain data structure: it locks only for its own mutations.
 class EventRegistry {
 public:
     struct Descriptor {
@@ -28,109 +26,63 @@ public:
         ::EventInternalId internalId;
     };
 
-    /// Interns the triple and returns its handle.
-    ///
-    /// Not idempotent: an already interned triple is rejected. Callers that only need the existing
-    /// handle must use find().
-    ///
-    /// @return std::nullopt if the triple is already interned or the identifier space is exhausted.
-    [[nodiscard]] std::optional<::EventId> add(::ModuleId        moduleId,
-                                               ::StringId        eventName,
-                                               ::EventInternalId eventInternalId) {
+    /// Not idempotent: an already interned triple is rejected; use find() for lookups.
+    /// @return std::nullopt if the triple exists or the id space is exhausted.
+    [[nodiscard]] std::optional<::EventId> add(::ModuleId moduleId, ::StringId eventName,
+                                               ::EventInternalId internalId) {
         std::lock_guard lg{mutex_};
 
-        if (nextId == std::numeric_limits<std::uint64_t>::max()) {
+        if (nextId_ == std::numeric_limits<std::uint64_t>::max()) {
             return std::nullopt;
         }
 
-        auto moduleIt = desc2id.find(moduleId);
-        if (moduleIt == desc2id.end()) {
-            moduleIt = desc2id.emplace(moduleId, EventName2EventIdMap{}).first;
-        }
-
-        auto nameIt = moduleIt->second.find(eventName);
-        if (nameIt == moduleIt->second.end()) {
-            nameIt = moduleIt->second.emplace(eventName, InternalId2EventIdMap{}).first;
-        }
-
-        const ::EventId eventId{nextId};
-        const auto [internalIdIt, success] = nameIt->second.emplace(eventInternalId, eventId);
-        if (not success) {
+        auto&            byInternalId = byModule_[moduleId][eventName];
+        const ::EventId eventId{nextId_};
+        if (not byInternalId.emplace(internalId, eventId).second) {
             return std::nullopt;
         }
 
-        ++nextId;
-        id2desc.emplace(eventId,
-                        Descriptor{
-                            .eventId    = eventId,
-                            .moduleId   = moduleId,
-                            .name       = eventName,
-                            .internalId = eventInternalId,
-                        });
-
+        ++nextId_;
+        byId_.emplace(eventId, Descriptor{eventId, moduleId, eventName, internalId});
         return eventId;
     }
 
-    /// Releases the event and returns its descriptor.
-    ///
-    /// Ids are never reused: `nextId` keeps increasing, so a released handle stays invalid forever.
-    ///
-    /// @return std::nullopt if the event is unknown.
+    /// Ids are never reused, so a released handle stays invalid forever.
+    /// @return the descriptor of the removed event, or std::nullopt if it is unknown.
     [[nodiscard]] std::optional<Descriptor> release(::EventId event) {
         std::lock_guard lg{mutex_};
 
-        const auto it = id2desc.find(event);
-        if (it == id2desc.end()) {
+        const auto it = byId_.find(event);
+        if (it == byId_.end()) {
             return std::nullopt;
         }
 
-        auto desc = std::move(it->second);
-        id2desc.erase(it);
-
-        const auto moduleIt = desc2id.find(desc.moduleId);
-        assert(moduleIt != desc2id.end());
-        if (moduleIt == desc2id.end()) {
-            return desc;
-        }
-
-        const auto nameIt = moduleIt->second.find(desc.name);
-        assert(nameIt != moduleIt->second.end());
-        if (nameIt == moduleIt->second.end()) {
-            return desc;
-        }
-
-        nameIt->second.erase(desc.internalId);
-        if (nameIt->second.empty()) {
-            moduleIt->second.erase(nameIt);
-            if (moduleIt->second.empty()) {
-                desc2id.erase(moduleIt);
-            }
-        }
-
-        return desc;
+        auto descriptor = std::move(it->second);
+        byId_.erase(it);
+        dropFromIndex(descriptor);
+        return descriptor;
     }
 
     [[nodiscard]] std::vector<::StringId> listEventNames(::ModuleId moduleId) const {
         std::lock_guard lg{mutex_};
 
-        const auto moduleIt = desc2id.find(moduleId);
-        if (moduleIt == desc2id.end()) {
+        const auto moduleIt = byModule_.find(moduleId);
+        if (moduleIt == byModule_.end()) {
             return {};
         }
 
-        std::vector<::StringId> list;
-        for (const auto& [id, desc] : moduleIt->second) {
-            list.emplace_back(id);
+        std::vector<::StringId> names;
+        names.reserve(moduleIt->second.size());
+        for (const auto& entry : moduleIt->second) {
+            names.push_back(entry.first);
         }
-
-        return list;
+        return names;
     }
 
-    [[nodiscard]] std::optional<::EventId> find(::ModuleId        moduleId,
-                                                ::StringId        eventName,
-                                                ::EventInternalId eventInternalId) const {
-        const auto moduleIt = desc2id.find(moduleId);
-        if (moduleIt == desc2id.end()) {
+    [[nodiscard]] std::optional<::EventId> find(::ModuleId moduleId, ::StringId eventName,
+                                                ::EventInternalId internalId) const {
+        const auto moduleIt = byModule_.find(moduleId);
+        if (moduleIt == byModule_.end()) {
             return std::nullopt;
         }
 
@@ -139,36 +91,56 @@ public:
             return std::nullopt;
         }
 
-        const auto intIdIt = nameIt->second.find(eventInternalId);
-        if (intIdIt == nameIt->second.end()) {
+        const auto internalIt = nameIt->second.find(internalId);
+        if (internalIt == nameIt->second.end()) {
             return std::nullopt;
         }
-
-        return intIdIt->second;
+        return internalIt->second;
     }
 
     [[nodiscard]] std::optional<Descriptor> describe(::EventId event) const {
-        const auto it = id2desc.find(event);
-        if (it == id2desc.end()) {
-            return std::nullopt;
-        }
-        return it->second;
+        const auto it = byId_.find(event);
+        return it == byId_.end() ? std::nullopt : std::optional<Descriptor>{it->second};
     }
 
     [[nodiscard]] std::size_t size() const {
-        return id2desc.size();
+        return byId_.size();
     }
 
 private:
+    using InternalIdToEventId = std::unordered_map<::EventInternalId, ::EventId>;
+    using NameToInternalIds   = std::unordered_map<::StringId, InternalIdToEventId>;
+    using ModuleToNames       = std::unordered_map<::ModuleId, NameToInternalIds>;
+
+    void dropFromIndex(const Descriptor& descriptor) {
+        const auto moduleIt = byModule_.find(descriptor.moduleId);
+        assert(moduleIt != byModule_.end());
+        if (moduleIt == byModule_.end()) {
+            return;
+        }
+
+        const auto nameIt = moduleIt->second.find(descriptor.name);
+        assert(nameIt != moduleIt->second.end());
+        if (nameIt == moduleIt->second.end()) {
+            return;
+        }
+
+        nameIt->second.erase(descriptor.internalId);
+        if (not nameIt->second.empty()) {
+            return;
+        }
+
+        moduleIt->second.erase(nameIt);
+        if (moduleIt->second.empty()) {
+            byModule_.erase(moduleIt);
+        }
+    }
+
     mutable std::mutex mutex_;
-    std::uint64_t      nextId{1u};
+    std::uint64_t      nextId_{1u};
 
-    using InternalId2EventIdMap = std::unordered_map<::EventInternalId, ::EventId>;
-    using EventName2EventIdMap  = std::unordered_map<::StringId, InternalId2EventIdMap>;
-    using ModuleId2EventIdMap   = std::unordered_map<::ModuleId, EventName2EventIdMap>;
-
-    ModuleId2EventIdMap                       desc2id;
-    std::unordered_map<::EventId, Descriptor> id2desc;
+    ModuleToNames                             byModule_;
+    std::unordered_map<::EventId, Descriptor> byId_;
 };
 
 }  // namespace ebe::impl

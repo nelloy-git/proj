@@ -15,22 +15,9 @@ concept IsId = requires(T v) {
 template <IsId T>
 struct IdHash {
     std::size_t operator()(const T& id) const noexcept {
-        return id.value;
+        return static_cast<std::size_t>(id.value);
     }
 };
-
-// template <typename T>
-// inline void hash_combine(std::size_t& seed, const T& v) {
-//     std::hash<T> hasher;
-//     seed ^= hasher(v) + 0x9e3779b9 + (seed << 6) + (seed >> 2);
-// }
-
-// template <typename... Args>
-// inline std::size_t hash_combine(const Args&... args) {
-//     std::size_t seed = 0;
-//     (..., hashCombine(seed, args));
-//     return seed;
-// }
 
 }  // namespace ebe::impl
 

@@ -34,9 +34,9 @@ namespace ebe::impl {
 
 /// Aggregated outcome of EventBus::publish().
 struct PublishReport {
-    std::size_t queued{0};    ///< Entries appended to a subscriber mailbox.
-    std::size_t skipped{0};   ///< Routes that disappeared before the entry was queued.
-    std::size_t rejected{0};  ///< Entries rejected because the payload is invalid.
+    std::size_t queued{0};
+    std::size_t skipped{0};
+    std::size_t rejected{0};
 
     [[nodiscard]] constexpr bool ok() const noexcept {
         return skipped == 0 and rejected == 0;
@@ -49,10 +49,10 @@ struct PublishReport {
 
 /// Aggregated outcome of EventBus::executeNext().
 struct BatchReport {
-    std::size_t processed{0};     ///< Subscribers that returned Result::COMPLETE.
-    std::size_t rejected{0};      ///< Subscribers that returned Result::REJECTED.
-    std::size_t unsubscribed{0};  ///< Subscribers that returned Result::UNSUBSCRIBE.
-    std::size_t skipped{0};       ///< Entries dropped because the route or subscriber disappeared.
+    std::size_t processed{0};
+    std::size_t rejected{0};
+    std::size_t unsubscribed{0};
+    std::size_t skipped{0};
 
     [[nodiscard]] constexpr bool ok() const noexcept {
         return rejected == 0;
@@ -61,32 +61,30 @@ struct BatchReport {
     [[nodiscard]] constexpr std::size_t total() const noexcept {
         return processed + rejected + unsubscribed + skipped;
     }
+
+    constexpr BatchReport& operator+=(const BatchReport& other) noexcept {
+        processed += other.processed;
+        rejected += other.rejected;
+        unsubscribed += other.unsubscribed;
+        skipped += other.skipped;
+        return *this;
+    }
 };
 
-/// Per-worker scratch state. The caller owns one context per worker thread and passes it to
-/// executeNext(); the batch buffer is reused across calls to avoid reallocating.
+/// Per-worker scratch state, reused across executeNext() calls to avoid reallocating the batch.
 struct WorkerContext {
     std::deque<PublishData> batch;
 };
 
 /// Event bus: registration, routing and per-subscriber deferred-delivery mailboxes.
 ///
-/// The bus is the composition root for the individual registries. It owns the string, module,
-/// event name, schema, event, subscriber and routing registries.
-///
-/// Events are identified by the triple (module, event name, internal id). The name-based overloads
-/// are convenience wrappers that use a reserved module and internal id, so a caller that does not
-/// need modules can keep using plain event names.
-///
-/// Delivery is per subscriber: publish() appends to the subscriber's mailbox and wakes a worker
-/// through the injection queue. executeNext() drains one subscriber's mailbox under its write
-/// capture. The caller drives the workers; the bus owns no threads.
+/// Events are identified by the triple (module, event name, internal id). Delivery is per subscriber:
+/// publish() appends to the subscriber's mailbox and wakes a worker through the injection queue;
+/// executeNext() drains one mailbox under its write capture. The caller drives the workers.
 class EventBus {
 public:
-    /// Snapshot of a registered event.
-    ///
-    /// `schemaId` is kept for source compatibility with the previous API. Events no longer carry a
-    /// schema: schema validation was removed from the bus, so the field is always std::nullopt.
+    /// Snapshot of a registered event. `schemaId` is always std::nullopt; it is kept for source
+    /// compatibility with the previous API.
     struct EventDescriptor {
         EventId                 id{};
         std::optional<SchemaId> schemaId;
@@ -258,9 +256,9 @@ public:
 
     // --- subscribers -------------------------------------------------------------------------------
 
-    [[nodiscard]] std::optional<SubscriberId> registerSubscriber(void*                     userData,
-                                                                 SubscriberProcessFn       process,
-                                                                 Subscriber<>::OnDestroyFn onDestroy = nullptr) {
+    [[nodiscard]] std::optional<SubscriberId> registerSubscriber(void*                 userData,
+                                                                 SubscriberProcessFn   process,
+                                                                 Subscriber::DestroyFn onDestroy = nullptr) {
         return subscribers_.add(userData, process, onDestroy);
     }
 
@@ -301,123 +299,62 @@ public:
 
     // --- publishing --------------------------------------------------------------------------------
 
-    /// Copies `payload` once and appends one mailbox entry per subscriber of `event`.
-    ///
-    /// @return std::nullopt if the event is unknown; otherwise the per-subscriber outcome.
+    /// Copies `payload` once per subscriber and queues one mailbox entry per subscriber of `event`.
+    /// @return std::nullopt if the event is unknown.
     [[nodiscard]] std::optional<PublishReport> publish(EventId event, Payload payload) {
-        const auto*   routes = routesSnapshot(event);
-        PublishReport report;
+        const auto* routes = routesSnapshot(event);
         if (routes == nullptr or routes->empty()) {
-            // No routes: distinguish an unknown event from a registered event without subscribers.
             if (not events_.describe(event).has_value()) {
                 return std::nullopt;
             }
-            return report;
+            return PublishReport{};
         }
 
         if (payload.data == nullptr and payload.size != 0) {
-            report.rejected = routes->size();
-            return report;
+            return PublishReport{.rejected = routes->size()};
         }
 
-        // Large payloads are copied once and shared by every subscriber entry; small ones are
-        // copied into each slot, which is cheaper than a heap allocation plus a pointer chase.
+        const bool isInline = payload.size <= PublishData::INLINE_PAYLOAD_CAPACITY;
+
+        // Large payloads are copied once and shared; small ones are cheap enough to inline per entry.
         std::shared_ptr<const std::vector<std::uint8_t>> sharedBuffer;
-        if (payload.size > PublishData::INLINE_PAYLOAD_CAPACITY) {
+        if (not isInline) {
             sharedBuffer = std::make_shared<const std::vector<std::uint8_t>>(payload.data, payload.data + payload.size);
         }
 
-        for (const auto& route : *routes) {
-            if (route->dead.load(std::memory_order_acquire)) {
-                ++report.skipped;
-                continue;
-            }
-
-            auto record = route->record.lock();
-            if (record == nullptr or not record->storage->isAlive()) {
-                ++report.skipped;
-                continue;
-            }
-
-            PublishData entry;
-            entry.event = event;
-            entry.route = route;
-            entry.size  = payload.size;
-            if (payload.size <= PublishData::INLINE_PAYLOAD_CAPACITY) {
+        return deliver(event, *routes, [&](PublishData& entry) {
+            entry.size = payload.size;
+            if (isInline) {
                 if (payload.size != 0) {
                     std::memcpy(entry.inlineData.data(), payload.data, payload.size);
                 }
             } else {
                 entry.heap = sharedBuffer;
             }
-
-            {
-                std::lock_guard lg{record->mailbox.mutex};
-                record->mailbox.queue.push_back(std::move(entry));
-            }
-            ++report.queued;
-
-            if (not record->queued.load(std::memory_order_relaxed) and
-                not record->queued.exchange(true, std::memory_order_acq_rel)) {
-                pushInjection(std::move(record));
-            }
-        }
-
-        return report;
+        });
     }
 
     /// Publishes an already immutable, shared payload without copying it.
-    ///
-    /// @return std::nullopt if the event is unknown; otherwise the per-subscriber outcome.
+    /// @return std::nullopt if the event is unknown.
     [[nodiscard]] std::optional<PublishReport> publish(EventId                                          event,
                                                        std::shared_ptr<const std::vector<std::uint8_t>> payload) {
-        const auto*   routes = routesSnapshot(event);
-        PublishReport report;
+        const auto* routes = routesSnapshot(event);
         if (routes == nullptr or routes->empty()) {
-            // No routes: distinguish an unknown event from a registered event without subscribers.
             if (not events_.describe(event).has_value()) {
                 return std::nullopt;
             }
-            return report;
+            return PublishReport{};
         }
 
         const auto size = payload ? payload->size() : 0;
         if (size > std::numeric_limits<std::uint32_t>::max()) {
-            report.rejected = routes->size();
-            return report;
+            return PublishReport{.rejected = routes->size()};
         }
 
-        for (const auto& route : *routes) {
-            if (route->dead.load(std::memory_order_acquire)) {
-                ++report.skipped;
-                continue;
-            }
-
-            auto record = route->record.lock();
-            if (record == nullptr or not record->storage->isAlive()) {
-                ++report.skipped;
-                continue;
-            }
-
-            PublishData entry;
-            entry.event = event;
-            entry.route = route;
-            entry.size  = static_cast<std::uint32_t>(size);
-            entry.heap  = payload;
-
-            {
-                std::lock_guard lg{record->mailbox.mutex};
-                record->mailbox.queue.push_back(std::move(entry));
-            }
-            ++report.queued;
-
-            if (not record->queued.load(std::memory_order_relaxed) and
-                not record->queued.exchange(true, std::memory_order_acq_rel)) {
-                pushInjection(std::move(record));
-            }
-        }
-
-        return report;
+        return deliver(event, *routes, [&](PublishData& entry) {
+            entry.size = static_cast<std::uint32_t>(size);
+            entry.heap = payload;
+        });
     }
 
     // --- execution ---------------------------------------------------------------------------------
@@ -455,15 +392,11 @@ public:
                 std::this_thread::yield();
                 continue;
             }
-            total.processed    += report.processed;
-            total.rejected     += report.rejected;
-            total.unsubscribed += report.unsubscribed;
-            total.skipped      += report.skipped;
+            total += report;
         }
 
         return total;
     }
-
 
     // --- introspection -----------------------------------------------------------------------------
 
@@ -508,11 +441,43 @@ private:
         return cache.routes.get();
     }
 
-    /// Pushes a record onto the injection queue.
-    ///
-    /// The lock-free queue is the common path; the mutex-protected deque is only used when the
-    /// queue is full (more pending records than INJECTION_CAPACITY), which requires that many
-    /// subscribers to have work at the same time.
+    /// Queues one entry per live route, filling the payload-specific fields through `fillEntry`.
+    template <typename FillEntry>
+    PublishReport deliver(EventId event, const SubscriberRoutes::RouteList& routes, FillEntry&& fillEntry) {
+        PublishReport report;
+        for (const auto& route : routes) {
+            if (route->dead.load(std::memory_order_acquire)) {
+                ++report.skipped;
+                continue;
+            }
+
+            auto record = route->record.lock();
+            if (record == nullptr or not record->storage->isAlive()) {
+                ++report.skipped;
+                continue;
+            }
+
+            PublishData entry;
+            entry.event = event;
+            entry.route = route;
+            fillEntry(entry);
+
+            {
+                std::lock_guard lg{record->mailbox.mutex};
+                record->mailbox.queue.push_back(std::move(entry));
+            }
+            ++report.queued;
+
+            if (not record->queued.load(std::memory_order_relaxed) and
+                not record->queued.exchange(true, std::memory_order_acq_rel)) {
+                pushInjection(std::move(record));
+            }
+        }
+        return report;
+    }
+
+    /// Pushes a record onto the injection queue. The mutex-protected deque is only used when the
+    /// lock-free queue is full (more pending records than INJECTION_CAPACITY).
     void pushInjection(std::shared_ptr<Record> record) {
         if (injectionQueue_.tryPush(std::move(record))) {
             return;
@@ -581,9 +546,9 @@ private:
 
         // A batch that cannot reach the first time check does not need the clock at all. This is the
         // common case when producers fan out one event per subscriber per round.
-        const bool  checkTime  = ctx.batch.size() > TIME_CHECK_INTERVAL;
-        const auto  deadline   = checkTime ? std::chrono::steady_clock::now() + TIME_SLICE
-                                           : std::chrono::steady_clock::time_point{};
+        const bool checkTime = ctx.batch.size() > TIME_CHECK_INTERVAL;
+        const auto deadline =
+            checkTime ? std::chrono::steady_clock::now() + TIME_SLICE : std::chrono::steady_clock::time_point{};
         std::size_t sinceCheck = 0;
         std::size_t consumed   = 0;
         bool        timeSliced = false;
@@ -656,21 +621,13 @@ private:
         }
     }
 
-    /// Removes every queued entry of `event` from the mailbox (strict one-shot).
+    /// Removes every queued entry of `event` from the mailbox.
     void purgeMailbox(const std::shared_ptr<Record>& record, EventId event) {
         std::lock_guard lg{record->mailbox.mutex};
-        auto&           queue = record->mailbox.queue;
-        queue.erase(std::remove_if(queue.begin(),
-                                   queue.end(),
-                                   [event](const PublishData& entry) { return entry.event == event; }),
-                    queue.end());
+        std::erase_if(record->mailbox.queue, [event](const PublishData& entry) { return entry.event == event; });
     }
 
-    /// Returns the unprocessed tail of `batch` to the front of the mailbox, preserving order.
-    ///
-    /// The processed prefix is dropped and the remainder is swapped in, so the cost is proportional
-    /// to the entries processed in this slice plus the entries published while it ran, not to the
-    /// size of the remainder. Entries published during the slice are appended after the remainder.
+    /// Moves the unprocessed tail of `batch` in front of the mailbox, preserving order.
     void requeueRemainder(const std::shared_ptr<Record>& record, std::deque<PublishData>& batch, std::size_t consumed) {
         std::lock_guard lg{record->mailbox.mutex};
 
@@ -699,7 +656,7 @@ private:
 
     inline static std::atomic<std::uint64_t> nextInstanceId_{1};
 
-    const std::uint64_t instanceId_{nextInstanceId_.fetch_add(1, std::memory_order_relaxed)};
+    const std::uint64_t        instanceId_{nextInstanceId_.fetch_add(1, std::memory_order_relaxed)};
     std::atomic<std::uint64_t> routesVersion_{0};
 
     ebe::detail::MpmcQueue<std::shared_ptr<Record>, INJECTION_CAPACITY> injectionQueue_;
@@ -709,4 +666,3 @@ private:
 };
 
 }  // namespace ebe::impl
-

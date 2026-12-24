@@ -12,44 +12,43 @@
 
 namespace ebe::impl {
 
+/// Interns module names into dense ModuleIds. Plain data structure with its own mutex.
 class ModuleRegistry {
 public:
+    /// @return std::nullopt if the name is already registered or the id space is exhausted.
     [[nodiscard]] std::optional<ModuleId> intern(StringId moduleName) {
         std::lock_guard lg{mutex_};
 
-        if (name2id_.contains(moduleName)) {
-            return std::nullopt;
-        }
-
-        if (nextId_ == std::numeric_limits<std::uint64_t>::max()) {
+        if (nameToId_.contains(moduleName) or nextId_ == std::numeric_limits<std::uint64_t>::max()) {
             return std::nullopt;
         }
 
         const auto moduleId = ModuleId{nextId_++};
-        name2id_.emplace(moduleName, moduleId);
-        id2name_.emplace(moduleId, moduleName);
+        nameToId_.emplace(moduleName, moduleId);
+        idToName_.emplace(moduleId, moduleName);
         return moduleId;
     }
 
-    std::optional<StringId> release(ModuleId moduleId) {
+    /// @return the name of the removed module, or std::nullopt if it is unknown.
+    [[nodiscard]] std::optional<StringId> release(ModuleId moduleId) {
         std::lock_guard lg{mutex_};
 
-        const auto      it = id2name_.find(moduleId);
-        if (it == id2name_.end()) {
+        const auto it = idToName_.find(moduleId);
+        if (it == idToName_.end()) {
             return std::nullopt;
         }
 
-        StringId moduleName = it->second;
-        name2id_.erase(moduleName);
-        id2name_.erase(it);
+        const StringId moduleName = it->second;
+        nameToId_.erase(moduleName);
+        idToName_.erase(it);
         return moduleName;
     }
 
     [[nodiscard]] std::optional<ModuleId> find(StringId moduleName) const {
         std::lock_guard lg{mutex_};
-        
-        const auto      it = name2id_.find(moduleName);
-        if (it == name2id_.end()) {
+
+        const auto it = nameToId_.find(moduleName);
+        if (it == nameToId_.end()) {
             return std::nullopt;
         }
         return it->second;
@@ -57,15 +56,16 @@ public:
 
     [[nodiscard]] std::size_t size() const {
         std::lock_guard lg{mutex_};
-        return name2id_.size();
+
+        return nameToId_.size();
     }
 
 private:
     mutable std::mutex mutex_;
 
     std::uint64_t                          nextId_{1u};
-    std::unordered_map<StringId, ModuleId> name2id_;
-    std::unordered_map<ModuleId, StringId> id2name_;
+    std::unordered_map<StringId, ModuleId> nameToId_;
+    std::unordered_map<ModuleId, StringId> idToName_;
 };
 
 }  // namespace ebe::impl

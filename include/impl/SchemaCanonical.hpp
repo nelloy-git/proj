@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <concepts>
 #include <cstddef>
 #include <cstdint>
 #include <span>
@@ -14,36 +15,33 @@
 
 namespace ebe::impl {
 
-/// Canonical representation of a binary FlatBuffers schema (`.bfbs`).
-///
-/// Two schemas are considered equal when their canonical byte streams are equal. The canonical form
-/// deliberately ignores information that does not affect the wire format or the schema semantics:
-/// `declaration_file`, `fbs_files` and documentation. Everything else (objects, fields, enums, services,
-/// attributes, defaults, offsets and type references) is serialised in a deterministic order, so the
-/// result does not depend on the order in which the schema was declared or on the paths used to build it.
+/// Canonical form of a .bfbs schema: a deterministic byte stream that ignores declaration order, file
+/// paths and documentation. Two schemas are equal when their canonical streams are equal.
 namespace schema_canonical {
 
 namespace detail {
+
+template <std::unsigned_integral T>
+inline void appendLittleEndian(std::vector<std::uint8_t>& out, T value) {
+    for (std::size_t shift = 0; shift < sizeof(T) * 8; shift += 8) {
+        out.push_back(static_cast<std::uint8_t>(value >> shift));
+    }
+}
 
 inline void appendU8(std::vector<std::uint8_t>& out, std::uint8_t value) {
     out.push_back(value);
 }
 
 inline void appendU16(std::vector<std::uint8_t>& out, std::uint16_t value) {
-    out.push_back(static_cast<std::uint8_t>(value & 0xFFu));
-    out.push_back(static_cast<std::uint8_t>((value >> 8u) & 0xFFu));
+    appendLittleEndian(out, value);
 }
 
 inline void appendU32(std::vector<std::uint8_t>& out, std::uint32_t value) {
-    for (unsigned shift = 0; shift < 32u; shift += 8u) {
-        out.push_back(static_cast<std::uint8_t>((value >> shift) & 0xFFu));
-    }
+    appendLittleEndian(out, value);
 }
 
 inline void appendU64(std::vector<std::uint8_t>& out, std::uint64_t value) {
-    for (unsigned shift = 0; shift < 64u; shift += 8u) {
-        out.push_back(static_cast<std::uint8_t>((value >> shift) & 0xFFu));
-    }
+    appendLittleEndian(out, value);
 }
 
 inline void appendI64(std::vector<std::uint8_t>& out, std::int64_t value) {
@@ -89,15 +87,14 @@ inline std::string_view typeReferenceName(const reflection::Type* type, const re
         return {};
     }
 
-    const auto index = static_cast<flatbuffers::uoffset_t>(type->index());
-    const auto base  = type->base_type();
-    const bool objectReference =
-        base == reflection::BaseType::Obj
-        or ((base == reflection::BaseType::Vector or base == reflection::BaseType::Vector64
-             or base == reflection::BaseType::Array)
-            and type->element() == reflection::BaseType::Obj);
+    const auto index  = static_cast<flatbuffers::uoffset_t>(type->index());
+    const auto base   = type->base_type();
+    const bool isComposite = base == reflection::BaseType::Vector or base == reflection::BaseType::Vector64 or
+                             base == reflection::BaseType::Array;
+    const bool isObject = base == reflection::BaseType::Obj or
+                          (isComposite and type->element() == reflection::BaseType::Obj);
 
-    if (objectReference) {
+    if (isObject) {
         const auto* objects = schema->objects();
         if (objects != nullptr and index < objects->size()) {
             return view(objects->Get(index)->name());
@@ -112,8 +109,7 @@ inline std::string_view typeReferenceName(const reflection::Type* type, const re
     return {};
 }
 
-inline void appendType(std::vector<std::uint8_t>& out,
-                       const reflection::Type*  type,
+inline void appendType(std::vector<std::uint8_t>& out, const reflection::Type* type,
                        const reflection::Schema* schema) {
     if (type == nullptr) {
         appendU8(out, 0xFFu);
@@ -143,8 +139,7 @@ std::vector<const T*> sortedByName(const flatbuffers::Vector<flatbuffers::Offset
     return sorted;
 }
 
-inline void appendObject(std::vector<std::uint8_t>& out,
-                         const reflection::Object* object,
+inline void appendObject(std::vector<std::uint8_t>& out, const reflection::Object* object,
                          const reflection::Schema* schema) {
     appendString(out, view(object->name()));
     appendU8(out, object->is_struct() ? 1u : 0u);
@@ -171,8 +166,7 @@ inline void appendObject(std::vector<std::uint8_t>& out,
     }
 }
 
-inline void appendEnum(std::vector<std::uint8_t>& out,
-                       const reflection::Enum*   enumeration,
+inline void appendEnum(std::vector<std::uint8_t>& out, const reflection::Enum* enumeration,
                        const reflection::Schema* schema) {
     appendString(out, view(enumeration->name()));
     appendU8(out, enumeration->is_union() ? 1u : 0u);
@@ -205,7 +199,8 @@ inline void appendService(std::vector<std::uint8_t>& out, const reflection::Serv
 
 }  // namespace detail
 
-/// @return true when `binarySchema` is a structurally valid `.bfbs` buffer.
+
+/// @return true when `binarySchema` is a structurally valid .bfbs buffer.
 [[nodiscard]] inline bool verify(std::span<const std::uint8_t> binarySchema) {
     if (binarySchema.empty()) {
         return false;
@@ -214,9 +209,7 @@ inline void appendService(std::vector<std::uint8_t>& out, const reflection::Serv
     return reflection::VerifySchemaBuffer(verifier);
 }
 
-/// Serialises the schema into a deterministic byte stream.
-///
-/// The caller must pass a buffer that already passed verify().
+/// Serialises the schema into a deterministic byte stream. The buffer must pass verify() first.
 [[nodiscard]] inline std::vector<std::uint8_t> canonicalize(std::span<const std::uint8_t> binarySchema) {
     std::vector<std::uint8_t> out;
     if (binarySchema.empty()) {

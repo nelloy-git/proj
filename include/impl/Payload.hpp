@@ -3,10 +3,10 @@
 #include <cstdint>
 
 namespace ebe::impl {
-    
+
 struct Payload {
     const std::uint8_t* data{nullptr};
-    const std::uint32_t size{0};
+    std::uint32_t       size{0};
 
     constexpr Payload() noexcept = default;
 
@@ -17,4 +17,4 @@ struct Payload {
     }
 };
 
-}  // namespace ebe
+}  // namespace ebe::impl

@@ -239,11 +239,12 @@ TEST(MpmcQueueBasics, SurvivesManyWraparounds) {
     }
 }
 
-TEST(MpmcQueueLayout, HonoursCustomCacheLineSize) {
-    using Queue = ebe::detail::MpmcQueue<int, 4, 128>;
+TEST(MpmcQueueLayout, AlignsToConfiguredCacheLineSize) {
+    using Queue = ebe::detail::MpmcQueue<int, 4>;
 
-    static_assert(alignof(Queue) >= 128, "custom cache line size must be honoured by the layout");
-    EXPECT_EQ(alignof(Queue) % 128, 0u);
+    static_assert(alignof(Queue) >= ebe::detail::kCacheLineSize,
+                  "queue must be aligned to the configured cache line size");
+    EXPECT_EQ(alignof(Queue) % ebe::detail::kCacheLineSize, 0u);
 }
 
 TEST(MpmcQueueTypes, TransfersNonTrivialPayload) {

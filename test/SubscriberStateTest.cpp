@@ -32,23 +32,21 @@ Result unsubscribeProcess(void* /*object*/, EventId /*event*/, ebe::impl::Payloa
 
 TEST(Subscriber, CreateReturnsAliveStorage) {
     Counter counter;
-    auto    storage = Subscriber<>::create(&counter, &countProcess, nullptr);
+    auto    storage = Subscriber::create(&counter, &countProcess, nullptr);
 
     ASSERT_TRUE(storage.has_value());
     EXPECT_TRUE(storage->operator->()->isAlive());
 }
 
-TEST(Subscriber, SupportsNonDefaultCacheLineSize) {
-    Counter counter;
-    auto    storage = Subscriber<128>::create(&counter, &countProcess, nullptr);
-
-    ASSERT_TRUE(storage.has_value());
-    EXPECT_TRUE(storage->operator->()->isAlive());
+TEST(Subscriber, AlignsToConfiguredCacheLineSize) {
+    static_assert(alignof(Subscriber) >= ebe::detail::kCacheLineSize,
+                  "subscriber must be aligned to the configured cache line size");
+    EXPECT_EQ(alignof(Subscriber) % ebe::detail::kCacheLineSize, 0u);
 }
 
 TEST(Subscriber, TryCaptureWriteSucceedsThenReportsBusy) {
     Counter counter;
-    auto    storage = Subscriber<>::create(&counter, &countProcess, nullptr);
+    auto    storage = Subscriber::create(&counter, &countProcess, nullptr);
     ASSERT_TRUE(storage.has_value());
 
     auto first = storage->operator->()->tryCaptureWrite();
@@ -61,7 +59,7 @@ TEST(Subscriber, TryCaptureWriteSucceedsThenReportsBusy) {
 
 TEST(Subscriber, MarkDeadIsNonBlockingAndMakesStateDead) {
     Counter counter;
-    auto    storage = Subscriber<>::create(&counter, &countProcess, nullptr);
+    auto    storage = Subscriber::create(&counter, &countProcess, nullptr);
     ASSERT_TRUE(storage.has_value());
 
     auto capture = storage->operator->()->tryCaptureWrite();
@@ -75,7 +73,7 @@ TEST(Subscriber, MarkDeadIsNonBlockingAndMakesStateDead) {
 
 TEST(Subscriber, DieWaitsForInFlightCapture) {
     Counter counter;
-    auto    storage = Subscriber<>::create(&counter, &countProcess, nullptr);
+    auto    storage = Subscriber::create(&counter, &countProcess, nullptr);
     ASSERT_TRUE(storage.has_value());
 
     auto capture = storage->operator->()->tryCaptureWrite();
@@ -99,7 +97,7 @@ TEST(Subscriber, DieWaitsForInFlightCapture) {
 
 TEST(Subscriber, DieIsIdempotent) {
     Counter counter;
-    auto    storage = Subscriber<>::create(&counter, &countProcess, nullptr);
+    auto    storage = Subscriber::create(&counter, &countProcess, nullptr);
     ASSERT_TRUE(storage.has_value());
 
     storage->operator->()->die();
@@ -110,7 +108,7 @@ TEST(Subscriber, DieIsIdempotent) {
 
 TEST(Subscriber, ProcessRunsCallbackUnderCapture) {
     Counter counter;
-    auto    storage = Subscriber<>::create(&counter, &countProcess, nullptr);
+    auto    storage = Subscriber::create(&counter, &countProcess, nullptr);
     ASSERT_TRUE(storage.has_value());
 
     auto capture = storage->operator->()->tryCaptureWrite();
@@ -123,7 +121,7 @@ TEST(Subscriber, ProcessRunsCallbackUnderCapture) {
 
 TEST(Subscriber, ProcessReturnsRejectedForNullCallback) {
     Counter counter;
-    auto    storage = Subscriber<>::create(&counter, nullptr, nullptr);
+    auto    storage = Subscriber::create(&counter, nullptr, nullptr);
     ASSERT_TRUE(storage.has_value());
 
     auto capture = storage->operator->()->tryCaptureWrite();
@@ -133,7 +131,7 @@ TEST(Subscriber, ProcessReturnsRejectedForNullCallback) {
 
 TEST(Subscriber, ProcessReleasesCaptureWhenCallbackThrows) {
     Counter counter;
-    auto    storage = Subscriber<>::create(&counter, &throwingProcess, nullptr);
+    auto    storage = Subscriber::create(&counter, &throwingProcess, nullptr);
     ASSERT_TRUE(storage.has_value());
 
     auto capture = storage->operator->()->tryCaptureWrite();
@@ -146,7 +144,7 @@ TEST(Subscriber, ProcessReleasesCaptureWhenCallbackThrows) {
 
 TEST(Subscriber, UnsubscribeResultIsPropagated) {
     Counter counter;
-    auto    storage = Subscriber<>::create(&counter, &unsubscribeProcess, nullptr);
+    auto    storage = Subscriber::create(&counter, &unsubscribeProcess, nullptr);
     ASSERT_TRUE(storage.has_value());
 
     auto capture = storage->operator->()->tryCaptureWrite();
@@ -159,7 +157,7 @@ TEST(Subscriber, OnDestroyRunsExactlyOnce) {
     const auto       onDestroy = [](void* p) { static_cast<std::atomic<int>*>(p)->fetch_add(1); };
 
     {
-        auto storage = Subscriber<>::create(&destroyed, nullptr, onDestroy);
+        auto storage = Subscriber::create(&destroyed, nullptr, onDestroy);
         ASSERT_TRUE(storage.has_value());
         auto shared = storage->share();
         EXPECT_EQ(destroyed.load(), 0);
@@ -170,7 +168,7 @@ TEST(Subscriber, OnDestroyRunsExactlyOnce) {
 
 TEST(Subscriber, StorageShareKeepsStateAlive) {
     Counter counter;
-    auto    storage = Subscriber<>::create(&counter, &countProcess, nullptr);
+    auto    storage = Subscriber::create(&counter, &countProcess, nullptr);
     ASSERT_TRUE(storage.has_value());
 
     {
@@ -183,7 +181,7 @@ TEST(Subscriber, StorageShareKeepsStateAlive) {
 
 TEST(Subscriber, ConcurrentTryCaptureWriteNeverOverlaps) {
     Counter counter;
-    auto    storage = Subscriber<>::create(&counter, &countProcess, nullptr);
+    auto    storage = Subscriber::create(&counter, &countProcess, nullptr);
     ASSERT_TRUE(storage.has_value());
 
     std::atomic<int>  holders{0};
@@ -217,7 +215,7 @@ TEST(Subscriber, ConcurrentTryCaptureWriteNeverOverlaps) {
 
 TEST(Subscriber, DieTerminatesUnderContention) {
     Counter counter;
-    auto    storage = Subscriber<>::create(&counter, &countProcess, nullptr);
+    auto    storage = Subscriber::create(&counter, &countProcess, nullptr);
     ASSERT_TRUE(storage.has_value());
 
     std::atomic<bool> stop{false};
@@ -260,7 +258,7 @@ TEST(Subscriber, DieTerminatesUnderContention) {
 
 TEST(Subscriber, ConcurrentDieCallsAllReturn) {
     Counter counter;
-    auto    storage = Subscriber<>::create(&counter, &countProcess, nullptr);
+    auto    storage = Subscriber::create(&counter, &countProcess, nullptr);
     ASSERT_TRUE(storage.has_value());
 
     std::atomic<int>         returned{0};

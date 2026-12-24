@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <iterator>
 #include <memory>
 #include <mutex>
 #include <shared_mutex>
@@ -17,23 +18,18 @@ namespace ebe::impl {
 
 /// Event -> subscribers index with per-route objects.
 ///
-/// This is a plain data structure: it performs no locking beyond its own mutex and does not know
-/// about the event, name or schema registries. The bus coordinates those.
-///
-/// Besides the event -> routes map it keeps the reverse subscriber -> routes index, so removing a
-/// subscriber touches only the routes it is actually subscribed to.
+/// Keeps both the event -> routes map and the reverse subscriber -> routes index. Route lists are
+/// copy-on-write: publish() iterates a shared snapshot without holding the mutex.
 class SubscriberRoutes {
 public:
     using RouteList = std::vector<std::shared_ptr<Route>>;
 
-    /// Subscribes `subscriber` to `event`.
-    ///
     /// @return false if the subscription already exists.
     [[nodiscard]] bool subscribe(EventId event, SubscriberId subscriber, std::weak_ptr<Record> record) {
         std::unique_lock lg{mutex_};
 
-        const auto routeIt = routes_.find(event);
-        if (routeIt != routes_.end() and findRoute(*routeIt->second, subscriber) != routeIt->second->end()) {
+        const auto routesIt = routes_.find(event);
+        if (routesIt != routes_.end() and findRoute(*routesIt->second, subscriber) != routesIt->second->end()) {
             return false;
         }
 
@@ -42,136 +38,72 @@ public:
         route->subscriber = subscriber;
         route->record     = std::move(record);
 
-        // Copy-on-write: publish() iterates a shared snapshot without holding the mutex, so the table
-        // entry is replaced instead of being mutated in place.
-        auto updated = routeIt == routes_.end() ? std::make_shared<RouteList>()
-                                                : std::make_shared<RouteList>(*routeIt->second);
+        auto updated = routesIt == routes_.end() ? std::make_shared<RouteList>()
+                                                 : std::make_shared<RouteList>(*routesIt->second);
         updated->push_back(route);
         routes_[event] = std::move(updated);
         subscriptions_[subscriber].push_back(std::move(route));
         return true;
     }
 
-    /// Convenience overload for callers that only need the routing structure.
     [[nodiscard]] bool subscribe(EventId event, SubscriberId subscriber) {
         return subscribe(event, subscriber, {});
     }
 
-    /// Removes the subscription and marks its route dead.
-    ///
     /// @return false if the subscription does not exist.
     [[nodiscard]] bool unsubscribe(EventId event, SubscriberId subscriber) {
         std::unique_lock lg{mutex_};
 
-        const auto routeIt = routes_.find(event);
-        if (routeIt == routes_.end()) {
+        const auto routesIt = routes_.find(event);
+        if (routesIt == routes_.end()) {
             return false;
         }
 
-        const auto& current = *routeIt->second;
-        const auto  it      = findRoute(current, subscriber);
-        if (it == current.end()) {
+        const auto routeIt = findRoute(*routesIt->second, subscriber);
+        if (routeIt == routesIt->second->end()) {
             return false;
         }
 
-        (*it)->dead.store(true, std::memory_order_release);
-
-        auto updated = std::make_shared<RouteList>();
-        updated->reserve(current.size() - 1);
-        for (const auto& route : current) {
-            if (route != *it) {
-                updated->push_back(route);
-            }
-        }
-        if (updated->empty()) {
-            routes_.erase(routeIt);
-        } else {
-            routeIt->second = std::move(updated);
-        }
-
-        const auto subscriptionIt = subscriptions_.find(subscriber);
-        if (subscriptionIt != subscriptions_.end()) {
-            auto& owned = subscriptionIt->second;
-            owned.erase(std::remove_if(owned.begin(),
-                                       owned.end(),
-                                       [event](const std::shared_ptr<Route>& route) {
-                                           return route->event == event;
-                                       }),
-                        owned.end());
-            if (owned.empty()) {
-                subscriptions_.erase(subscriptionIt);
-            }
-        }
+        (*routeIt)->dead.store(true, std::memory_order_release);
+        dropRoute(routesIt, subscriber);
+        dropSubscriptions(subscriber, event);
         return true;
     }
 
-    /// Removes every subscription of `event` and marks their routes dead.
     void removeEvent(EventId event) {
         std::unique_lock lg{mutex_};
 
-        const auto routeIt = routes_.find(event);
-        if (routeIt == routes_.end()) {
+        const auto routesIt = routes_.find(event);
+        if (routesIt == routes_.end()) {
             return;
         }
 
-        for (const auto& route : *routeIt->second) {
+        for (const auto& route : *routesIt->second) {
             route->dead.store(true, std::memory_order_release);
-            const auto subscriptionIt = subscriptions_.find(route->subscriber);
-            if (subscriptionIt == subscriptions_.end()) {
-                continue;
-            }
-            auto& owned = subscriptionIt->second;
-            owned.erase(std::remove_if(owned.begin(),
-                                       owned.end(),
-                                       [event](const std::shared_ptr<Route>& r) {
-                                           return r->event == event;
-                                       }),
-                        owned.end());
-            if (owned.empty()) {
-                subscriptions_.erase(subscriptionIt);
-            }
+            dropSubscriptions(route->subscriber, event);
         }
-        routes_.erase(routeIt);
+        routes_.erase(routesIt);
     }
 
-    /// Removes every subscription that references `subscriber` and marks their routes dead.
     void removeSubscriber(SubscriberId subscriber) {
         std::unique_lock lg{mutex_};
 
-        const auto subscriptionIt = subscriptions_.find(subscriber);
-        if (subscriptionIt == subscriptions_.end()) {
+        const auto subscriptionsIt = subscriptions_.find(subscriber);
+        if (subscriptionsIt == subscriptions_.end()) {
             return;
         }
 
-        for (const auto& route : subscriptionIt->second) {
+        for (const auto& route : subscriptionsIt->second) {
             route->dead.store(true, std::memory_order_release);
-            const auto routeIt = routes_.find(route->event);
-            if (routeIt == routes_.end()) {
-                continue;
-            }
-            const auto& current = *routeIt->second;
-            auto        updated = std::make_shared<RouteList>();
-            updated->reserve(current.size());
-            for (const auto& r : current) {
-                if (r->subscriber != subscriber) {
-                    updated->push_back(r);
-                }
-            }
-            if (updated->empty()) {
-                routes_.erase(routeIt);
-            } else {
-                routeIt->second = std::move(updated);
+            const auto routesIt = routes_.find(route->event);
+            if (routesIt != routes_.end()) {
+                dropRoute(routesIt, subscriber);
             }
         }
-        subscriptions_.erase(subscriptionIt);
+        subscriptions_.erase(subscriptionsIt);
     }
 
-    /// @return an immutable snapshot of the routes of `event`, or nullptr when the event has none.
-    ///
-    /// The snapshot is shared with the routing table: publish() iterates it without holding the
-    /// mutex, and a concurrent subscribe/unsubscribe replaces the table entry instead of mutating the
-    /// snapshot in place. Route::dead is atomic, so a snapshot taken before an unsubscribe still
-    /// observes the removal.
+    /// @return an immutable snapshot of the routes of `event`, or nullptr when it has none.
     [[nodiscard]] std::shared_ptr<const RouteList> routesOf(EventId event) const {
         std::shared_lock lg{mutex_};
 
@@ -203,7 +135,6 @@ public:
         return it == routes_.end() ? 0 : it->second->size();
     }
 
-    /// @return the number of events that currently have at least one subscriber.
     [[nodiscard]] std::size_t routeCount() const {
         std::shared_lock lg{mutex_};
 
@@ -211,16 +142,46 @@ public:
     }
 
 private:
+    using RouteMap = std::unordered_map<EventId, std::shared_ptr<const RouteList>>;
+
     [[nodiscard]] static RouteList::const_iterator findRoute(const RouteList& routes, SubscriberId subscriber) {
-        return std::find_if(routes.begin(), routes.end(), [subscriber](const std::shared_ptr<Route>& route) {
+        return std::find_if(routes.begin(), routes.end(), [subscriber](const auto& route) {
             return route->subscriber == subscriber;
         });
     }
 
+    /// Replaces the event's route list with a copy that omits `subscriber`.
+    void dropRoute(RouteMap::iterator routesIt, SubscriberId subscriber) {
+        auto updated = std::make_shared<RouteList>();
+        updated->reserve(routesIt->second->size());
+        std::copy_if(routesIt->second->begin(),
+                     routesIt->second->end(),
+                     std::back_inserter(*updated),
+                     [subscriber](const auto& route) { return route->subscriber != subscriber; });
+
+        if (updated->empty()) {
+            routes_.erase(routesIt);
+        } else {
+            routesIt->second = std::move(updated);
+        }
+    }
+
+    void dropSubscriptions(SubscriberId subscriber, EventId event) {
+        const auto it = subscriptions_.find(subscriber);
+        if (it == subscriptions_.end()) {
+            return;
+        }
+
+        std::erase_if(it->second, [event](const auto& route) { return route->event == event; });
+        if (it->second.empty()) {
+            subscriptions_.erase(it);
+        }
+    }
+
     mutable std::shared_mutex mutex_;
 
-    std::unordered_map<EventId, std::shared_ptr<const RouteList>> routes_;
-    std::unordered_map<SubscriberId, RouteList>                   subscriptions_;
+    RouteMap                                    routes_;
+    std::unordered_map<SubscriberId, RouteList> subscriptions_;
 };
 
 }  // namespace ebe::impl

@@ -17,30 +17,25 @@ namespace ebe::impl {
 
 struct Record;
 
-/// One (event, subscriber) subscription.
-///
-/// The route is shared between the routing tables and the mailbox entries. `dead` is set when the
-/// subscription is removed; a worker checks it before invoking the callback, so an entry that was
-/// already queued for a removed route is skipped instead of delivered.
+/// One (event, subscriber) subscription, shared by the routing tables and the mailbox entries.
+/// `dead` is set on removal so an entry already queued for the route is skipped instead of delivered.
 struct Route {
-    EventId           event{};
-    SubscriberId      subscriber{};
+    EventId               event{};
+    SubscriberId          subscriber{};
     std::weak_ptr<Record> record;
-    std::atomic<bool> dead{false};
+    std::atomic<bool>     dead{false};
 };
 
 /// One queued event for a subscriber.
 ///
-/// Small payloads live in the entry itself; larger ones are copied once into a shared, immutable
-/// buffer that every subscriber entry references.
+/// Small payloads live in the entry itself; larger ones are copied once into a shared, immutable buffer.
 struct PublishData {
     static constexpr std::size_t INLINE_PAYLOAD_CAPACITY = 64;
 
     EventId                                          event{};
     std::shared_ptr<const Route>                     route;
     std::uint32_t                                    size{0};
-    // Deliberately not zero-initialised: publish() writes exactly `size` bytes and data() only ever
-    // reads those bytes, so clearing the remaining capacity on every publish is wasted work.
+    // Not zero-initialised on purpose: publish() writes exactly `size` bytes and data() reads only those.
     std::array<std::uint8_t, INLINE_PAYLOAD_CAPACITY> inlineData;
     std::shared_ptr<const std::vector<std::uint8_t>> heap;
 
@@ -61,20 +56,19 @@ struct Mailbox {
 
 /// Registry record: the subscriber state plus its mailbox and wakeup flag.
 ///
-/// `queued` is true while the record is present in the injection queue or in a worker's hands. It
-/// suppresses duplicate wakeups: a producer only pushes the record when the flag transitions from
-/// false to true.
+/// `queued` is true while the record is in the injection queue or in a worker's hands; it suppresses
+/// duplicate wakeups.
 struct Record {
-    explicit Record(Subscriber<>::Storage state) : storage{std::move(state)} { }
+    explicit Record(Subscriber::Storage state) : storage{std::move(state)} { }
 
     Record(const Record&)            = delete;
     Record& operator=(const Record&) = delete;
     Record(Record&&)                 = delete;
     Record& operator=(Record&&)      = delete;
 
-    Subscriber<>::Storage storage;
-    Mailbox               mailbox;
-    std::atomic<bool>     queued{false};
+    Subscriber::Storage storage;
+    Mailbox             mailbox;
+    std::atomic<bool>   queued{false};
 };
 
 }  // namespace ebe::impl

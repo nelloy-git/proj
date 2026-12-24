@@ -14,27 +14,22 @@
 
 namespace ebe::impl {
 
-/// Stores registered subscribers and their mailboxes.
-///
-/// This is a plain data structure: it performs no locking beyond its own mutex and does not know
-/// about the event, name or schema registries. The event -> subscribers index lives in
-/// SubscriberRoutes.
+/// Stores registered subscribers and their mailboxes. Plain data structure with its own mutex;
+/// the event -> subscriber index lives in SubscriberRoutes.
 class SubscriberRegistry {
 public:
-    /// Adds a subscriber.
+    /// @return std::nullopt if `process` is null or the id space is exhausted.
     ///
-    /// `userData` is owned by the Subscriber when `onDestroy` is non-null; otherwise it is
-    /// borrowed and must outlive every callback.
-    ///
-    /// @return std::nullopt if `process` is null or the identifier space is exhausted.
-    [[nodiscard]] std::optional<SubscriberId> add(void*                     userData,
-                                                  SubscriberProcessFn       process,
-                                                  Subscriber<>::OnDestroyFn onDestroy) {
+    /// `userData` is owned by the Subscriber when `onDestroy` is non-null; otherwise it is borrowed and
+    /// must outlive every callback.
+    [[nodiscard]] std::optional<SubscriberId> add(void*                 userData,
+                                                  SubscriberProcessFn   process,
+                                                  Subscriber::DestroyFn onDestroy) {
         if (process == nullptr) {
             return std::nullopt;
         }
 
-        auto storage = Subscriber<>::create(userData, process, onDestroy);
+        auto storage = Subscriber::create(userData, process, onDestroy);
         if (not storage.has_value()) {
             return std::nullopt;
         }
@@ -51,14 +46,8 @@ public:
         return id;
     }
 
-    /// Removes the subscriber, marks its state dead and discards its mailbox.
-    ///
-    /// Blocks until no callback is running (die()), so the caller may destroy the subscriber's
-    /// `userData` once this returns. Entries already in the injection queue observe dead and are
-    /// dropped by the worker.
-    ///
-    /// @return false if the subscriber is unknown. Callers that also own the event -> subscribers
-    ///         index must drop the subscriber's routes themselves.
+    /// Marks the subscriber dead, waits for a running callback and discards its mailbox.
+    /// @return false if the subscriber is unknown.
     [[nodiscard]] bool remove(SubscriberId subscriberId) {
         std::shared_ptr<Record> removed;
         {
@@ -72,8 +61,7 @@ public:
             records_.erase(it);
         }
 
-        // Block outside the registry lock: a callback that is still running may call back into the
-        // bus (for example publish()), and holding the lock here would deadlock with it.
+        // Outside the registry lock: a running callback may call back into the bus (e.g. publish()).
         removed->storage->die();
 
         {
@@ -83,7 +71,7 @@ public:
         return true;
     }
 
-    /// @return the record of the subscriber, or nullptr if the subscriber is unknown.
+    /// @return the record of the subscriber, or nullptr if it is unknown.
     [[nodiscard]] std::shared_ptr<Record> find(SubscriberId subscriber) const {
         std::lock_guard lg{mutex_};
 

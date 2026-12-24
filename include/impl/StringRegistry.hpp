@@ -17,16 +17,9 @@ namespace ebe::impl {
 
 /// Append-only string interner backed by a monotonic arena.
 ///
-/// Every distinct string is copied exactly once into a `std::pmr::monotonic_buffer_resource`; the
-/// lookup table stores `std::string_view`s into that arena. The arena never moves or frees a block
-/// it has handed out, so a view returned by name() stays valid for the lifetime of the registry,
-/// even when the map rehashes or the arena grows.
-///
-/// There is deliberately no release(): ids are stable forever, which is what the routing snapshots
-/// rely on. If a string must be reclaimed, use a refcounted registry instead.
-///
-/// This is a plain data structure: it performs no locking. Callers that share an instance between
-/// threads must serialize access themselves.
+/// Each distinct string is copied once into the arena; the lookup table stores views into it, so a view
+/// returned by name() stays valid for the lifetime of the registry. There is deliberately no release():
+/// ids are stable forever, which the routing snapshots rely on.
 class StringRegistry {
 public:
     using Value = decltype(StringId::value);
@@ -37,27 +30,23 @@ public:
     };
 
     StringRegistry() {
-        // Id 0 is never handed out, so index 0 of id2string_ stays empty.
-        id2string_.push_back({});
+        idToName_.push_back({});
     }
 
-    // The arena is neither copyable nor movable, so the registry is not either.
     StringRegistry(const StringRegistry&)            = delete;
     StringRegistry& operator=(const StringRegistry&) = delete;
     StringRegistry(StringRegistry&&)                 = delete;
     StringRegistry& operator=(StringRegistry&&)      = delete;
 
-    /// Interns `str` and returns its id.
-    ///
-    /// Idempotent: interning an already known string returns the existing id with `inserted ==
-    /// false`. `std::nullopt` means `str` is empty or the identifier space is exhausted.
+    /// Idempotent: interning a known string returns its id with `inserted == false`.
+    /// @return std::nullopt for an empty string or an exhausted id space.
     [[nodiscard]] std::optional<InternResult> intern(std::string_view str) {
         if (str.empty()) {
             return std::nullopt;
         }
 
         std::lock_guard lg{mutex_};
-        if (const auto it = string2id_.find(str); it != string2id_.end()) {
+        if (const auto it = nameToId_.find(str); it != nameToId_.end()) {
             return InternResult{it->second, false};
         }
 
@@ -65,23 +54,16 @@ public:
             return std::nullopt;
         }
 
-        // Copy the bytes into the arena exactly once. monotonic_buffer_resource never moves or
-        // frees a block it has handed out, so `stored` stays valid for the registry's lifetime.
         auto* const bytes = static_cast<char*>(arena_.allocate(str.size(), alignof(char)));
         std::memcpy(bytes, str.data(), str.size());
         const std::string_view stored{bytes, str.size()};
 
-        const auto id = StringId{nextId_};
+        const StringId id{nextId_};
+        idToName_.push_back(stored);
 
-        // Grow the reverse index first: if it throws, the lookup table is untouched. If the
-        // emplace below throws or reports a duplicate, pop_back() rolls the vector back.
-        id2string_.push_back(stored);
-
-        const auto [it, success] = string2id_.emplace(stored, id);
-        if (not success) {
-            // Unreachable: the lookup above already ruled out a duplicate and this structure is
-            // not thread-safe.
-            id2string_.pop_back();
+        const auto [it, inserted] = nameToId_.emplace(stored, id);
+        if (not inserted) {
+            idToName_.pop_back();
             return InternResult{it->second, false};
         }
 
@@ -93,45 +75,46 @@ public:
     [[nodiscard]] std::optional<StringId> find(std::string_view str) const {
         std::lock_guard lg{mutex_};
 
-        const auto it = string2id_.find(str);
-        if (it == string2id_.end()) {
+        const auto it = nameToId_.find(str);
+        if (it == nameToId_.end()) {
             return std::nullopt;
         }
         return it->second;
     }
 
     /// @return the interned string behind `id`, or std::nullopt.
-    ///
-    /// The returned view points into the arena and stays valid for the registry's lifetime.
     [[nodiscard]] std::optional<std::string_view> name(StringId id) const {
         std::lock_guard lg{mutex_};
 
         const auto index = static_cast<std::size_t>(id.value);
-        if (index == 0 or index >= id2string_.size()) {
+        if (index == 0 or index >= idToName_.size()) {
             return std::nullopt;
         }
-        return id2string_[index];
+        return idToName_[index];
     }
 
     [[nodiscard]] bool contains(StringId id) const {
         std::lock_guard lg{mutex_};
-        return id.value > 0 and id.value < id2string_.size();
+
+        const auto index = static_cast<std::size_t>(id.value);
+        return index > 0 and index < idToName_.size();
     }
 
     [[nodiscard]] std::size_t size() const {
         std::lock_guard lg{mutex_};
-        return string2id_.size();
+
+        return nameToId_.size();
     }
 
 private:
     mutable std::mutex mutex_;
 
-    // Declared before the containers so that it outlives them: they hold views into its memory.
+    // Declared first so that it outlives the containers holding views into it.
     std::pmr::monotonic_buffer_resource arena_;
 
-    std::pmr::unordered_map<std::string_view, StringId, detail::TransparentStringHash, std::equal_to<>> string2id_{
+    std::pmr::unordered_map<std::string_view, StringId, detail::TransparentStringHash, std::equal_to<>> nameToId_{
         &arena_};
-    std::pmr::vector<std::string_view> id2string_{&arena_};
+    std::pmr::vector<std::string_view> idToName_{&arena_};
 
     Value nextId_{1u};
 };

@@ -16,8 +16,8 @@ namespace {
 
 using Payload = std::uint32_t;
 
-template <std::uint32_t Capacity, std::uint32_t CacheLineSize = 64>
-using Ring = ebe::detail::MpmcRing<sizeof(Payload), alignof(Payload), Capacity, CacheLineSize>;
+template <std::uint32_t Capacity>
+using Ring = ebe::detail::MpmcRing<sizeof(Payload), alignof(Payload), Capacity>;
 
 /// Writes `value` through the two-phase API: claim a slot, construct the payload, publish it.
 template <typename RingType>
@@ -200,11 +200,12 @@ TEST(MpmcRingBasics, SurvivesManyWraparounds) {
     }
 }
 
-TEST(MpmcRingLayout, HonoursCustomCacheLineSize) {
-    using WideRing = Ring<4, 128>;
+TEST(MpmcRingLayout, AlignsToConfiguredCacheLineSize) {
+    using RingType = Ring<4>;
 
-    static_assert(alignof(WideRing) >= 128, "custom cache line size must be honoured by the layout");
-    EXPECT_EQ(alignof(WideRing) % 128, 0u);
+    static_assert(alignof(RingType) >= ebe::detail::kCacheLineSize,
+                  "ring must be aligned to the configured cache line size");
+    EXPECT_EQ(alignof(RingType) % ebe::detail::kCacheLineSize, 0u);
 }
 
 TEST(MpmcRingLayout, AlignsSlotStorageForThePayload) {

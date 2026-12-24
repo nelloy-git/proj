@@ -3,6 +3,8 @@
 set(EBE_TESTS
     MpmcRingTest
     MpmcQueueTest
+    ObjectPoolTest
+    RefCountedTest
     CApiTest
     StringRegistryTest
     SchemaRegistryTest

@@ -20,6 +20,10 @@ set(BUILD_GMOCK ON CACHE BOOL "" FORCE)
 set(INSTALL_GTEST OFF CACHE BOOL "" FORCE)
 add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/3rd_party/googletest" "${CMAKE_BINARY_DIR}/googletest")
 
+# Assumed cache line size used to pad hot atomics (see include/detail/Config.hpp). Must be a power of two.
+# This is a build-time constant, not a runtime setting: it feeds alignas() and static_assert().
+set(EBE_CACHE_LINE_SIZE 64 CACHE STRING "Assumed cache line size in bytes (power of two)")
+
 # Header-only part of the library: targets that only need the headers link this instead of `ebe`.
 # The flatbuffers headers are exposed here because the core verifies payloads against a binary schema without
 # linking libflatbuffers.
@@ -28,6 +32,10 @@ target_include_directories(ebe_headers
     INTERFACE
         "${CMAKE_CURRENT_SOURCE_DIR}/include"
         "${CMAKE_CURRENT_SOURCE_DIR}/3rd_party/flatbuffers/include"
+)
+target_compile_definitions(ebe_headers
+    INTERFACE
+        EBE_CACHE_LINE_SIZE=${EBE_CACHE_LINE_SIZE}
 )
 
 enable_testing()

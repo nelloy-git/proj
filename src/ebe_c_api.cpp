@@ -16,13 +16,13 @@
 namespace {
 
 /// Adapter that turns a C callback into the type-erased entry point the bus expects.
-struct CSubscriber {
+struct CSubscriberAdapter {
     ebe_process_fn process{nullptr};
     void*          user{nullptr};
 };
 
 ebe::impl::Result cProcessThunk(void* raw, ebe::EventId event, ebe::impl::Payload payload) {
-    auto* self = static_cast<CSubscriber*>(raw);
+    auto* self = static_cast<CSubscriberAdapter*>(raw);
     if (self == nullptr or self->process == nullptr) {
         return ebe::impl::Result::REJECTED;
     }
@@ -57,12 +57,26 @@ bool validName(const char* name) noexcept {
     return name != nullptr and name[0] != '\0';
 }
 
+void fillReport(const ebe::impl::PublishReport& report, ebe_dispatch_report& out) noexcept {
+    out.queued       = report.queued;
+    out.skipped      = report.skipped;
+    out.completed    = 0;
+    out.rejected     = report.rejected;
+    out.unsubscribed = 0;
+}
+
+void fillReport(const ebe::impl::BatchReport& report, ebe_dispatch_report& out) noexcept {
+    out.queued       = 0;
+    out.skipped      = report.skipped;
+    out.completed    = report.processed;
+    out.rejected     = report.rejected;
+    out.unsubscribed = report.unsubscribed;
+}
+
 }  // namespace
 
 /// Recycles message buffers so a steady publish rate does not allocate on every message.
-///
-/// The pool is shared-owned: a message keeps it alive through the deleter of its byte buffer, so messages may
-/// outlive the bus that created them.
+/// A message keeps the pool alive through its buffer deleter, so messages may outlive the bus.
 struct MessagePool {
     std::mutex                                              mutex;
     std::vector<std::shared_ptr<std::vector<std::uint8_t>>> freeBuffers;
@@ -70,9 +84,38 @@ struct MessagePool {
     std::size_t                                             maxBufferCapacity{1u << 20};
 };
 
+namespace {
+
+std::shared_ptr<std::vector<std::uint8_t>> takeBuffer(const std::shared_ptr<MessagePool>& pool) {
+    std::lock_guard lg{pool->mutex};
+
+    if (pool->freeBuffers.empty()) {
+        return std::make_shared<std::vector<std::uint8_t>>();
+    }
+
+    auto buffer = std::move(pool->freeBuffers.back());
+    pool->freeBuffers.pop_back();
+    return buffer;
+}
+
+void recycleBuffer(const std::shared_ptr<MessagePool>& pool,
+                   const std::shared_ptr<std::vector<std::uint8_t>>& buffer) {
+    // Oversized buffers are not worth caching: they would pin memory for the lifetime of the pool.
+    if (buffer->capacity() > pool->maxBufferCapacity) {
+        return;
+    }
+
+    std::lock_guard lg{pool->mutex};
+    if (pool->freeBuffers.size() < pool->maxFreeBuffers) {
+        pool->freeBuffers.push_back(buffer);
+    }
+}
+
+}  // namespace
+
 struct ebe_bus {
-    ebe::impl::EventBus                       bus;
-    std::vector<std::unique_ptr<CSubscriber>> adapters;
+    ebe::impl::EventBus                              bus;
+    std::vector<std::unique_ptr<CSubscriberAdapter>> adapters;
 
     std::shared_ptr<MessagePool> messagePool{std::make_shared<MessagePool>()};
 };
@@ -122,16 +165,13 @@ ebe_status EBE_CALL ebe_register_event_name(ebe_bus* bus, const char* name, ebe_
     });
 }
 
-ebe_status EBE_CALL ebe_unregister_event_name(ebe_bus* bus, ebe_event_name_id name) {
+ebe_status EBE_CALL ebe_unregister_event_name(ebe_bus* bus, ebe_event_name_id /*name*/) {
     if (bus == nullptr) {
         return EBE_STATUS_INVALID_ARGUMENT;
     }
 
-    return guard([&] {
-        // Strings are append-only: an interned event name cannot be released.
-        static_cast<void>(name);
-        return EBE_STATUS_UNKNOWN_NAME;
-    });
+    // Strings are append-only: an interned event name cannot be released.
+    return EBE_STATUS_UNKNOWN_NAME;
 }
 
 ebe_status EBE_CALL ebe_find_event_name(ebe_bus* bus, const char* name, ebe_event_name_id* out_name) {
@@ -446,7 +486,7 @@ ebe_status EBE_CALL ebe_register_subscriber(ebe_bus*           bus,
     }
 
     return guard([&] {
-        auto adapter = std::make_unique<CSubscriber>(CSubscriber{process, user});
+        auto adapter = std::make_unique<CSubscriberAdapter>(CSubscriberAdapter{process, user});
         bus->adapters.push_back(std::move(adapter));
 
         const auto id = bus->bus.registerSubscriber(bus->adapters.back().get(), &cProcessThunk);
@@ -549,17 +589,7 @@ ebe_status EBE_CALL ebe_message_create(ebe_bus*            bus,
     return guard([&] {
         const auto pool = bus->messagePool;
 
-        std::shared_ptr<std::vector<std::uint8_t>> buffer;
-        {
-            std::lock_guard lock{pool->mutex};
-            if (not pool->freeBuffers.empty()) {
-                buffer = std::move(pool->freeBuffers.back());
-                pool->freeBuffers.pop_back();
-            }
-        }
-        if (not buffer) {
-            buffer = std::make_shared<std::vector<std::uint8_t>>();
-        }
+        auto buffer = takeBuffer(pool);
         if (size != 0) {
             buffer->assign(data, data + size);
         } else {
@@ -568,16 +598,7 @@ ebe_status EBE_CALL ebe_message_create(ebe_bus*            bus,
 
         auto message   = std::make_unique<ebe_message>();
         message->bytes = std::shared_ptr<const std::vector<std::uint8_t>>(
-            buffer.get(), [pool, buffer](const std::vector<std::uint8_t>*) {
-                // Oversized buffers are not worth caching: they would pin memory for the lifetime of the pool.
-                if (buffer->capacity() > pool->maxBufferCapacity) {
-                    return;
-                }
-                std::lock_guard lock{pool->mutex};
-                if (pool->freeBuffers.size() < pool->maxFreeBuffers) {
-                    pool->freeBuffers.push_back(buffer);
-                }
-            });
+            buffer.get(), [pool, buffer](const std::vector<std::uint8_t>*) { recycleBuffer(pool, buffer); });
         *out_message = message.release();
         return EBE_STATUS_OK;
     });
@@ -623,19 +644,13 @@ ebe_status EBE_CALL ebe_publish(ebe_bus* bus, ebe_event_id event, ebe_buffer pay
     }
 
     return guard([&] {
-        // The bus verifies the payload against the event's schema before queueing it, so a payload that does not
-        // match is reported as rejected instead of reaching a subscriber.
         const auto published = bus->bus.publish(
             ebe::EventId{event}, ebe::impl::Payload{payload.data, static_cast<std::uint32_t>(payload.size)});
         if (not published.has_value()) {
             return EBE_STATUS_UNKNOWN_EVENT;
         }
 
-        out_report->queued       = published->queued;
-        out_report->skipped      = published->skipped;
-        out_report->completed    = 0;
-        out_report->rejected     = published->rejected;
-        out_report->unsubscribed = 0;
+        fillReport(*published, *out_report);
         return EBE_STATUS_OK;
     });
 }
@@ -649,21 +664,14 @@ ebe_status EBE_CALL ebe_publish_message(ebe_bus*             bus,
     }
 
     return guard([&] {
-        // The bus verifies the payload against the event's schema before queueing it, so a payload that does not
-        // match is reported as rejected instead of reaching a subscriber.
-        //
-        // The queue entries share ownership of the message bytes, so the caller may release its own reference
-        // as soon as this call returns.
+        // The queue entries share ownership of the message bytes, so the caller may release its own
+        // reference as soon as this call returns.
         const auto published = bus->bus.publish(ebe::EventId{event}, message->bytes);
         if (not published.has_value()) {
             return EBE_STATUS_UNKNOWN_EVENT;
         }
 
-        out_report->queued       = published->queued;
-        out_report->skipped      = published->skipped;
-        out_report->completed    = 0;
-        out_report->rejected     = published->rejected;
-        out_report->unsubscribed = 0;
+        fillReport(*published, *out_report);
         return EBE_STATUS_OK;
     });
 }
@@ -675,7 +683,7 @@ ebe_status EBE_CALL ebe_execute_next(ebe_bus* bus, ebe_result* out_result) {
 
     return guard([&] {
         thread_local ebe::impl::WorkerContext ctx;
-        const auto                            report = bus->bus.executeNext(ctx);
+        const auto report = bus->bus.executeNext(ctx);
         if (report.total() == 0) {
             return EBE_STATUS_EMPTY;
         }
@@ -698,16 +706,12 @@ ebe_status EBE_CALL ebe_execute_next_batch(ebe_bus* bus, ebe_dispatch_report* ou
 
     return guard([&] {
         thread_local ebe::impl::WorkerContext ctx;
-        const auto                            report = bus->bus.executeNext(ctx);
+        const auto report = bus->bus.executeNext(ctx);
         if (report.total() == 0) {
             return EBE_STATUS_EMPTY;
         }
 
-        out_report->queued       = 0;
-        out_report->skipped      = report.skipped;
-        out_report->completed    = report.processed;
-        out_report->rejected     = report.rejected;
-        out_report->unsubscribed = report.unsubscribed;
+        fillReport(report, *out_report);
         return EBE_STATUS_OK;
     });
 }
@@ -718,13 +722,7 @@ ebe_status EBE_CALL ebe_execute_all(ebe_bus* bus, ebe_dispatch_report* out_repor
     }
 
     return guard([&] {
-        const auto report = bus->bus.executeAll();
-
-        out_report->queued       = 0;
-        out_report->skipped      = report.skipped;
-        out_report->completed    = report.processed;
-        out_report->rejected     = report.rejected;
-        out_report->unsubscribed = report.unsubscribed;
+        fillReport(bus->bus.executeAll(), *out_report);
         return EBE_STATUS_OK;
     });
 }
