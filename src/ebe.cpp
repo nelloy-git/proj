@@ -20,12 +20,19 @@ void clear_error() noexcept {
     tls_last_error_message = "no error";
 }
 
-void* default_alloc(std::size_t size, void* /*user_data*/) noexcept {
-    return ::operator new(size, std::nothrow);
+void* default_alloc(std::size_t size, std::size_t alignment, void* /*user_data*/) noexcept {
+    if (alignment <= alignof(std::max_align_t)) {
+        return ::operator new(size, std::nothrow);
+    }
+    return ::operator new(size, std::align_val_t(alignment), std::nothrow);
 }
 
-void default_free(void* ptr, void* /*user_data*/) noexcept {
-    ::operator delete(ptr);
+void default_free(void* ptr, std::size_t alignment, void* /*user_data*/) noexcept {
+    if (alignment <= alignof(std::max_align_t)) {
+        ::operator delete(ptr);
+        return;
+    }
+    ::operator delete(ptr, std::align_val_t(alignment));
 }
 
 }  // namespace
@@ -54,7 +61,7 @@ ebe_status ebe_create(const char* name, const ebe_allocator* allocator,
         effective = *allocator;
     }
 
-    void* memory = effective.alloc(sizeof(ebe_handle), effective.user_data);
+    void* memory = effective.alloc(sizeof(ebe_handle), alignof(ebe_handle), effective.user_data);
     if (memory == nullptr) {
         set_error(EBE_ERR_OUT_OF_MEMORY, "failed to allocate handle");
         return EBE_ERR_OUT_OF_MEMORY;
@@ -66,7 +73,7 @@ ebe_status ebe_create(const char* name, const ebe_allocator* allocator,
         handle->allocator = effective;
     } catch (...) {
         handle->~ebe_handle();
-        effective.free(memory, effective.user_data);
+        effective.free(memory, alignof(ebe_handle), effective.user_data);
         set_error(EBE_ERR_OUT_OF_MEMORY, "failed to initialize handle");
         return EBE_ERR_OUT_OF_MEMORY;
     }
@@ -82,7 +89,7 @@ void ebe_destroy(ebe_handle* handle) {
     }
     const ebe_allocator allocator = handle->allocator;
     handle->~ebe_handle();
-    allocator.free(handle, allocator.user_data);
+    allocator.free(handle, alignof(ebe_handle), allocator.user_data);
     clear_error();
 }
 

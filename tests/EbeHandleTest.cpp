@@ -2,23 +2,25 @@
 
 #include <gtest/gtest.h>
 
+#include <cstddef>
 #include <cstdlib>
-#include <cstring>
 
 namespace {
 
 struct counting_allocator {
-    int allocs = 0;
-    int frees = 0;
+    int         allocs         = 0;
+    int         frees          = 0;
+    std::size_t last_alignment = 0;
 };
 
-void* counting_alloc(std::size_t size, void* user_data) {
+void* counting_alloc(std::size_t size, std::size_t alignment, void* user_data) {
     auto* state = static_cast<counting_allocator*>(user_data);
     ++state->allocs;
+    state->last_alignment = alignment;
     return std::malloc(size);
 }
 
-void counting_free(void* ptr, void* user_data) {
+void counting_free(void* ptr, std::size_t /*alignment*/, void* user_data) {
     auto* state = static_cast<counting_allocator*>(user_data);
     ++state->frees;
     std::free(ptr);
@@ -26,7 +28,7 @@ void counting_free(void* ptr, void* user_data) {
 
 }  // namespace
 
-TEST(EbeHandle, CreateAndDestroy) {
+TEST(EbeHandleTest, CreateAndDestroy) {
     ebe_handle* handle = nullptr;
     ASSERT_EQ(ebe_create("demo", nullptr, &handle), EBE_OK);
     ASSERT_NE(handle, nullptr);
@@ -34,7 +36,7 @@ TEST(EbeHandle, CreateAndDestroy) {
     ebe_destroy(handle);
 }
 
-TEST(EbeHandle, SetGetValueAndDoSomething) {
+TEST(EbeHandleTest, SetGetValueAndDoSomething) {
     ebe_handle* handle = nullptr;
     ASSERT_EQ(ebe_create("demo", nullptr, &handle), EBE_OK);
 
@@ -51,28 +53,15 @@ TEST(EbeHandle, SetGetValueAndDoSomething) {
     ebe_destroy(handle);
 }
 
-TEST(EbeHandle, CustomAllocatorIsUsed) {
+TEST(EbeHandleTest, CustomAllocatorIsUsed) {
     counting_allocator state;
     ebe_allocator allocator{counting_alloc, counting_free, &state};
 
     ebe_handle* handle = nullptr;
     ASSERT_EQ(ebe_create("demo", &allocator, &handle), EBE_OK);
     EXPECT_EQ(state.allocs, 1);
+    EXPECT_NE(state.last_alignment, 0u);
 
     ebe_destroy(handle);
     EXPECT_EQ(state.frees, 1);
-}
-
-TEST(EbeErrors, InvalidArguments) {
-    ebe_handle* handle = nullptr;
-    EXPECT_EQ(ebe_create(nullptr, nullptr, &handle), EBE_ERR_INVALID_ARG);
-    EXPECT_EQ(ebe_last_error(), EBE_ERR_INVALID_ARG);
-    EXPECT_NE(std::strlen(ebe_last_error_message()), 0u);
-
-    EXPECT_EQ(ebe_create("demo", nullptr, nullptr), EBE_ERR_INVALID_ARG);
-
-    ASSERT_EQ(ebe_create("demo", nullptr, &handle), EBE_OK);
-    EXPECT_EQ(ebe_get_value(handle, nullptr), EBE_ERR_INVALID_ARG);
-    EXPECT_EQ(ebe_set_value(nullptr, 1), EBE_ERR_INVALID_ARG);
-    ebe_destroy(handle);
 }

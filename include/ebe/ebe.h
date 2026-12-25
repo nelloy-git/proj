@@ -35,10 +35,14 @@ typedef enum ebe_status {
  * Pass a pointer to this struct to ebe_create() to control how the handle
  * itself is allocated. Both callbacks must be non-NULL; user_data is passed
  * through unchanged. Pass NULL to ebe_create() to use the default allocator.
+ *
+ * alloc() must return a block of at least size bytes aligned to alignment
+ * (a power of two), or NULL on failure. free() receives the same alignment
+ * that was passed to alloc() for the block being released.
  */
 typedef struct ebe_allocator {
-    void* (*alloc)(size_t size, void* user_data);
-    void (*free)(void* ptr, void* user_data);
+    void* (*alloc)(size_t size, size_t alignment, void* user_data);
+    void (*free)(void* ptr, size_t alignment, void* user_data);
     void* user_data;
 } ebe_allocator;
 

@@ -1,3 +1,9 @@
 CompileFlags:
   # GCC module-scanning flags emitted by CMake are not understood by clangd.
   Remove: [-fmodules-ts, -fmodule-mapper=*, -fdeps-format=*]
+  # Headers that no translation unit includes get a compile command borrowed
+  # from an unrelated file (e.g. a googletest source), which lacks the project
+  # include paths. Add them explicitly. Paths are relative to the compile
+  # command's working directory (the build directory), so cover both the
+  # build/ and build/<preset>/ layouts.
+  Add: [-I../include, -I../../include, -I./src/include]

@@ -7,9 +7,11 @@ C++26 library skeleton with a stable C API.
 ```
 include/ebe/ebe.h      public C API (valid C17)
 include/ebe/ebe.hpp    header-only C++ RAII wrapper
+include/details/Interner.hpp  header-only string interner (internal C++ utility)
+include/details/Allocator.hpp std::pmr::memory_resource over ebe_allocator
 src/ebe.cpp            implementation (C++26, extern "C" facade)
 src/ebe_internal.hpp   internal handle definition
-tests/                 GoogleTest suite + C17 header compile check
+tests/                 GoogleTest suite (ClassNameTest.cpp) + C17 header compile check
 examples/              example_c (C17) and example_cpp (RAII wrapper)
 ```
 
@@ -22,10 +24,20 @@ examples/              example_c (C17) and example_cpp (RAII wrapper)
 - Errors: `enum ebe_status` return codes plus a thread-local last error
   (`ebe_last_error()`, `ebe_last_error_message()`).
 - Memory: `ebe_create()` accepts an optional `ebe_allocator`; pass `NULL`
-  for the default allocator. Handles are freed with `ebe_destroy()`.
+  for the default allocator. `alloc(size, alignment, user_data)` must return
+  memory aligned to `alignment` (a power of two); `free(ptr, alignment,
+  user_data)` receives the same alignment. Handles are freed with
+  `ebe_destroy()`.
+- PMR: `include/details/Allocator.hpp` (`ebe::details::Allocator`) adapts an
+  `ebe_allocator` to `std::pmr::memory_resource`, so `std::pmr` containers and
+  `std::pmr::polymorphic_allocator` can use the same custom memory source.
 - Thread safety: only the last-error slot is thread-local; a handle must
   not be shared between threads concurrently.
 - Version macros live in `ebe.h` (`EBE_VERSION_MAJOR/MINOR/PATCH/STRING`).
+- Interner: `include/details/Interner.hpp` (`ebe::details::Interner`) maps
+  strings to stable `uint32_t` ids (`0` = `invalid_id`), is thread-safe via
+  one fine-grained lock, and never removes entries, so ids and `lookup()`
+  strings stay valid for its lifetime.
 - No install rules yet; the library is consumed from the build tree via
   the `ebe::ebe` CMake alias.
 

@@ -7,12 +7,23 @@ FetchContent_Declare(
 )
 FetchContent_MakeAvailable(googletest)
 
-add_executable(ebe_tests test_ebe.cpp)
-target_link_libraries(ebe_tests PRIVATE ebe::ebe GTest::gtest_main)
-ebe_enable_warnings(ebe_tests)
-ebe_enable_sanitizers(ebe_tests)
+# One standalone gtest binary per test file, named after the class under test
+# (ClassNameTest.cpp -> ClassNameTest). Header-only tests link ebe::ebe for the
+# include directories only.
+set(EBE_TESTS
+    AllocatorTest
+    EbeHandleTest
+    EbeErrorsTest
+    InternerTest
+)
 
-add_test(NAME ebe_tests COMMAND ebe_tests)
+foreach(test IN LISTS EBE_TESTS)
+    add_executable(${test} "${CMAKE_CURRENT_SOURCE_DIR}/${test}.cpp")
+    target_link_libraries(${test} PRIVATE ebe::ebe GTest::gtest_main)
+    ebe_enable_warnings(${test})
+    ebe_enable_sanitizers(${test})
+    add_test(NAME ${test} COMMAND ${test})
+endforeach()
 
 # Compile-only check: the public header must be valid C17.
 add_library(ebe_header_check OBJECT header_check.c)
