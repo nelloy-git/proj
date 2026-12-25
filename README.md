@@ -7,8 +7,10 @@ C++26 library skeleton with a stable C API.
 ```
 include/ebe/ebe.h      public C API (valid C17)
 include/ebe/ebe.hpp    header-only C++ RAII wrapper
-include/details/Interner.hpp  header-only string interner (internal C++ utility)
-include/details/Allocator.hpp std::pmr::memory_resource over ebe_allocator
+include/details/StringInterner.hpp  header-only string interner (internal C++ utility)
+include/details/StrongType.hpp      distinct-type wrapper for scalar ids
+include/details/StrongType*.hpp     optional IO/hash/format integrations for StrongType
+include/details/Allocator.hpp       std::pmr::memory_resource over ebe_allocator
 src/ebe.cpp            implementation (C++26, extern "C" facade)
 src/ebe_internal.hpp   internal handle definition
 tests/                 GoogleTest suite (ClassNameTest.cpp) + C17 header compile check
@@ -34,10 +36,16 @@ examples/              example_c (C17) and example_cpp (RAII wrapper)
 - Thread safety: only the last-error slot is thread-local; a handle must
   not be shared between threads concurrently.
 - Version macros live in `ebe.h` (`EBE_VERSION_MAJOR/MINOR/PATCH/STRING`).
-- Interner: `include/details/Interner.hpp` (`ebe::details::Interner`) maps
-  strings to stable `uint32_t` ids (`0` = `invalid_id`), is thread-safe via
-  one fine-grained lock, and never removes entries, so ids and `lookup()`
-  strings stay valid for its lifetime.
+- Interner: `include/details/StringInterner.hpp`
+  (`ebe::details::StringInterner`) maps strings to stable ids
+  (`StringInterner::INVALID_ID` = 0), is thread-safe via one fine-grained
+  lock, and never removes
+  entries, so ids and `lookup()` strings stay valid for its lifetime. Its
+  `IdType` is a `StrongType` (`include/details/StrongType.hpp`), so string ids
+  cannot be mixed with other integer ids. All storage is `std::pmr`-based: the
+  constructor accepts a `std::pmr::memory_resource*` (default resource when
+  omitted), so it can share the same custom memory source as the rest of the
+  system.
 - No install rules yet; the library is consumed from the build tree via
   the `ebe::ebe` CMake alias.
 
@@ -68,4 +76,21 @@ cmake --preset dev-asan
 cmake --build --preset dev-asan
 ctest --preset dev-asan
 ```
+
+Thread sanitizer (separate build directory, mutually exclusive with ASan):
+
+```sh
+cmake --preset dev-tsan
+cmake --build --preset dev-tsan
+ctest --preset dev-tsan
+```
+
+## Static analysis and formatting
+
+```sh
+clang-tidy -p build tests/*.cpp
+cmake --build --preset dev --target format-check   # requires clang-format
+```
+
+The `format-check` target is created only when `clang-format` is found.
 

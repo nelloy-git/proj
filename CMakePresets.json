@@ -41,6 +41,17 @@
         "CMAKE_BUILD_TYPE": "Debug",
         "EBE_ENABLE_SANITIZERS": "ON"
       }
+    },
+    {
+      "name": "dev-tsan",
+      "displayName": "Debug + TSan (build/tsan)",
+      "inherits": "base",
+      "binaryDir": "${sourceDir}/build/tsan",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug",
+        "CMAKE_CXX_FLAGS": "-fsanitize=thread -fno-omit-frame-pointer",
+        "CMAKE_EXE_LINKER_FLAGS": "-fsanitize=thread"
+      }
     }
   ],
   "buildPresets": [
@@ -55,6 +66,10 @@
     {
       "name": "dev-asan",
       "configurePreset": "dev-asan"
+    },
+    {
+      "name": "dev-tsan",
+      "configurePreset": "dev-tsan"
     }
   ],
   "testPresets": [
@@ -68,6 +83,13 @@
     {
       "name": "dev-asan",
       "configurePreset": "dev-asan",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "dev-tsan",
+      "configurePreset": "dev-tsan",
       "output": {
         "outputOnFailure": true
       }

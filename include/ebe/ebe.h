@@ -1,17 +1,17 @@
 #ifndef EBE_EBE_H
 #define EBE_EBE_H
 
-#include <stddef.h>
-
 #include <ebe/ebe_export.h>
+
+#include <stddef.h>
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
-#define EBE_VERSION_MAJOR 0
-#define EBE_VERSION_MINOR 1
-#define EBE_VERSION_PATCH 0
+#define EBE_VERSION_MAJOR  0
+#define EBE_VERSION_MINOR  1
+#define EBE_VERSION_PATCH  0
 #define EBE_VERSION_STRING "0.1.0"
 
 /*
@@ -22,9 +22,10 @@ extern "C" {
  * ebe_last_error_message(). The slot always reflects the most recent API
  * call made from the current thread.
  */
-typedef enum ebe_status {
-    EBE_OK = 0,
-    EBE_ERR_INVALID_ARG = 1,
+typedef enum ebe_status
+{
+    EBE_OK                = 0,
+    EBE_ERR_INVALID_ARG   = 1,
     EBE_ERR_OUT_OF_MEMORY = 2,
     EBE_ERR_INVALID_STATE = 3
 } ebe_status;
@@ -58,8 +59,7 @@ typedef struct ebe_handle ebe_handle;
  * Thread safety: a handle must not be used from multiple threads
  * concurrently; only the last-error slot is thread-local.
  */
-EBE_API ebe_status ebe_create(const char* name, const ebe_allocator* allocator,
-                              ebe_handle** out_handle);
+EBE_API ebe_status ebe_create(const char* name, const ebe_allocator* allocator, ebe_handle** out_handle);
 
 /*
  * Destroys a handle. Passing NULL is a no-op.

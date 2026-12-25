@@ -8,7 +8,7 @@
  * Internal definition of the opaque handle. Never exposed to C consumers.
  */
 struct ebe_handle {
-    std::string name;
-    int value = 0;
+    std::string   name;
+    int           value = 0;
     ebe_allocator allocator{};
 };

@@ -55,7 +55,7 @@ TEST(EbeHandleTest, SetGetValueAndDoSomething) {
 
 TEST(EbeHandleTest, CustomAllocatorIsUsed) {
     counting_allocator state;
-    ebe_allocator allocator{counting_alloc, counting_free, &state};
+    ebe_allocator      allocator{counting_alloc, counting_free, &state};
 
     ebe_handle* handle = nullptr;
     ASSERT_EQ(ebe_create("demo", &allocator, &handle), EBE_OK);

@@ -16,10 +16,11 @@ namespace ebe {
 
 class error : public std::runtime_error {
 public:
-    error(ebe_status status, const std::string& message)
-        : std::runtime_error(message), status_(status) {}
+    error(ebe_status status, const std::string& message) : std::runtime_error(message), status_(status) { }
 
-    ebe_status status() const noexcept { return status_; }
+    ebe_status status() const noexcept {
+        return status_;
+    }
 
 private:
     ebe_status status_;
@@ -38,17 +39,18 @@ inline void check(ebe_status status) {
 
 class handle {
 public:
-    explicit handle(const char* name, const ebe_allocator* allocator = nullptr)
-        : handle_(nullptr) {
+    explicit handle(const char* name, const ebe_allocator* allocator = nullptr) : handle_(nullptr) {
         detail::check(ebe_create(name, allocator, &handle_));
     }
 
-    ~handle() { ebe_destroy(handle_); }
+    ~handle() {
+        ebe_destroy(handle_);
+    }
 
-    handle(const handle&) = delete;
+    handle(const handle&)            = delete;
     handle& operator=(const handle&) = delete;
 
-    handle(handle&& other) noexcept : handle_(std::exchange(other.handle_, nullptr)) {}
+    handle(handle&& other) noexcept : handle_(std::exchange(other.handle_, nullptr)) { }
 
     handle& operator=(handle&& other) noexcept {
         if (this != &other) {
@@ -58,9 +60,13 @@ public:
         return *this;
     }
 
-    const char* name() const { return ebe_get_name(handle_); }
+    const char* name() const {
+        return ebe_get_name(handle_);
+    }
 
-    void set_value(int value) { detail::check(ebe_set_value(handle_, value)); }
+    void set_value(int value) {
+        detail::check(ebe_set_value(handle_, value));
+    }
 
     int value() const {
         int result = 0;
@@ -74,7 +80,9 @@ public:
         return result;
     }
 
-    ebe_handle* get() const noexcept { return handle_; }
+    ebe_handle* get() const noexcept {
+        return handle_;
+    }
 
 private:
     ebe_handle* handle_;

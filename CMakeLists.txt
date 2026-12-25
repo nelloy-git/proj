@@ -35,6 +35,28 @@ function(ebe_enable_sanitizers target)
     endif()
 endfunction()
 
+# Optional formatting gate: `cmake --build --preset dev --target format-check`.
+# The target only exists when clang-format is available.
+find_program(EBE_CLANG_FORMAT NAMES clang-format clang-format-21 clang-format-20 clang-format-19)
+if(EBE_CLANG_FORMAT)
+    file(GLOB_RECURSE EBE_FORMAT_SOURCES
+        ${PROJECT_SOURCE_DIR}/include/*.h
+        ${PROJECT_SOURCE_DIR}/include/*.hpp
+        ${PROJECT_SOURCE_DIR}/src/*.cpp
+        ${PROJECT_SOURCE_DIR}/src/*.hpp
+        ${PROJECT_SOURCE_DIR}/tests/*.c
+        ${PROJECT_SOURCE_DIR}/tests/*.cpp
+        ${PROJECT_SOURCE_DIR}/tests/*.hpp
+        ${PROJECT_SOURCE_DIR}/examples/*.c
+        ${PROJECT_SOURCE_DIR}/examples/*.cpp
+    )
+    add_custom_target(format-check
+        COMMAND ${EBE_CLANG_FORMAT} --dry-run --Werror ${EBE_FORMAT_SOURCES}
+        COMMENT "Checking formatting with clang-format"
+        VERBATIM
+    )
+endif()
+
 add_subdirectory(src)
 
 if(EBE_BUILD_TESTS)

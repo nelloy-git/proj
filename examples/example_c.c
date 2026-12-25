@@ -1,5 +1,4 @@
 #include <ebe/ebe.h>
-
 #include <stdio.h>
 
 int main(void) {

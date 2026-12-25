@@ -1,22 +1,22 @@
-#include <ebe/ebe.h>
-
 #include "ebe_internal.hpp"
+
+#include <ebe/ebe.h>
 
 #include <cstddef>
 #include <new>
 
 namespace {
 
-thread_local ebe_status tls_last_error = EBE_OK;
+thread_local ebe_status  tls_last_error         = EBE_OK;
 thread_local const char* tls_last_error_message = "no error";
 
 void set_error(ebe_status status, const char* message) noexcept {
-    tls_last_error = status;
+    tls_last_error         = status;
     tls_last_error_message = message;
 }
 
 void clear_error() noexcept {
-    tls_last_error = EBE_OK;
+    tls_last_error         = EBE_OK;
     tls_last_error_message = "no error";
 }
 
@@ -39,8 +39,7 @@ void default_free(void* ptr, std::size_t alignment, void* /*user_data*/) noexcep
 
 extern "C" {
 
-ebe_status ebe_create(const char* name, const ebe_allocator* allocator,
-                      ebe_handle** out_handle) {
+ebe_status ebe_create(const char* name, const ebe_allocator* allocator, ebe_handle** out_handle) {
     if (out_handle == nullptr) {
         set_error(EBE_ERR_INVALID_ARG, "out_handle must not be NULL");
         return EBE_ERR_INVALID_ARG;
@@ -69,7 +68,7 @@ ebe_status ebe_create(const char* name, const ebe_allocator* allocator,
 
     ebe_handle* handle = new (memory) ebe_handle();
     try {
-        handle->name = name;
+        handle->name      = name;
         handle->allocator = effective;
     } catch (...) {
         handle->~ebe_handle();

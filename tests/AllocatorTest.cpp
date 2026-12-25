@@ -1,10 +1,11 @@
+#include "TestAllocator.hpp"
+
 #include <details/Allocator.hpp>
 
 #include <gtest/gtest.h>
 
 #include <cstddef>
 #include <cstdint>
-#include <cstdlib>
 #include <memory_resource>
 #include <new>
 #include <stdexcept>
@@ -12,41 +13,15 @@
 
 namespace {
 
-struct counting_state {
-    int         allocs              = 0;
-    int         frees               = 0;
-    std::size_t bytes               = 0;
-    std::size_t last_alignment      = 0;
-    std::size_t last_free_alignment = 0;
-};
-
-void* counting_alloc(std::size_t size, std::size_t alignment, void* user_data) {
-    auto* state = static_cast<counting_state*>(user_data);
-    ++state->allocs;
-    state->bytes          += size;
-    state->last_alignment  = alignment;
-    if (alignment <= alignof(std::max_align_t)) {
-        return std::malloc(size);
-    }
-    return ::operator new(size, std::align_val_t(alignment), std::nothrow);
-}
-
-void counting_free(void* ptr, std::size_t alignment, void* user_data) {
-    auto* state = static_cast<counting_state*>(user_data);
-    ++state->frees;
-    state->last_free_alignment = alignment;
-    if (alignment <= alignof(std::max_align_t)) {
-        std::free(ptr);
-        return;
-    }
-    ::operator delete(ptr, std::align_val_t(alignment));
-}
+using ebe::test::counting_alloc;
+using ebe::test::counting_free;
+using ebe::test::counting_state;
 
 void* failing_alloc(std::size_t /*size*/, std::size_t /*alignment*/, void* /*user_data*/) {
     return nullptr;
 }
 
-void failing_free(void* /*ptr*/, std::size_t /*alignment*/, void* /*user_data*/) {}
+void failing_free(void* /*ptr*/, std::size_t /*alignment*/, void* /*user_data*/) { }
 
 struct alignas(64) over_aligned {
     std::byte data[64]{};
@@ -55,7 +30,7 @@ struct alignas(64) over_aligned {
 }  // namespace
 
 TEST(AllocatorTest, ForwardsToEbeAllocator) {
-    counting_state           state;
+    counting_state          state;
     ebe::details::Allocator allocator({counting_alloc, counting_free, &state});
 
     void* ptr = allocator.allocate(128, 8);
@@ -68,7 +43,7 @@ TEST(AllocatorTest, ForwardsToEbeAllocator) {
 }
 
 TEST(AllocatorTest, WorksWithPmrContainers) {
-    counting_state           state;
+    counting_state          state;
     ebe::details::Allocator allocator({counting_alloc, counting_free, &state});
 
     {
@@ -85,7 +60,7 @@ TEST(AllocatorTest, WorksWithPmrContainers) {
 }
 
 TEST(AllocatorTest, ForwardsAlignment) {
-    counting_state           state;
+    counting_state          state;
     ebe::details::Allocator allocator({counting_alloc, counting_free, &state});
 
     void* ptr = allocator.allocate(64, 64);
@@ -97,7 +72,7 @@ TEST(AllocatorTest, ForwardsAlignment) {
 }
 
 TEST(AllocatorTest, SupportsOverAlignedAllocations) {
-    counting_state           state;
+    counting_state          state;
     ebe::details::Allocator allocator({counting_alloc, counting_free, &state});
 
     std::pmr::polymorphic_allocator<over_aligned> pa(&allocator);
@@ -111,7 +86,7 @@ TEST(AllocatorTest, SupportsOverAlignedAllocations) {
 }
 
 TEST(AllocatorTest, ZeroSizeAllocationReturnsUsableBlock) {
-    counting_state           state;
+    counting_state          state;
     ebe::details::Allocator allocator({counting_alloc, counting_free, &state});
 
     void* ptr = allocator.allocate(0, 8);
@@ -123,7 +98,7 @@ TEST(AllocatorTest, ZeroSizeAllocationReturnsUsableBlock) {
 }
 
 TEST(AllocatorTest, EqualityComparesUnderlyingAllocator) {
-    counting_state           state;
+    counting_state          state;
     ebe::details::Allocator first({counting_alloc, counting_free, &state});
     ebe::details::Allocator same({counting_alloc, counting_free, &state});
     ebe::details::Allocator other({counting_alloc, counting_free, nullptr});
@@ -135,7 +110,7 @@ TEST(AllocatorTest, EqualityComparesUnderlyingAllocator) {
 }
 
 TEST(AllocatorTest, PolymorphicHelperBindsResource) {
-    counting_state           state;
+    counting_state          state;
     ebe::details::Allocator allocator({counting_alloc, counting_free, &state});
 
     auto pa = allocator.polymorphic();
@@ -145,8 +120,8 @@ TEST(AllocatorTest, PolymorphicHelperBindsResource) {
 TEST(AllocatorTest, ThrowsBadAllocWhenAllocatorFails) {
     ebe::details::Allocator allocator({failing_alloc, failing_free, nullptr});
 
-    EXPECT_THROW((void)allocator.allocate(16, 8), std::bad_alloc);
-    EXPECT_THROW((void)allocator.allocate(64, 64), std::bad_alloc);
+    EXPECT_THROW((void) allocator.allocate(16, 8), std::bad_alloc);
+    EXPECT_THROW((void) allocator.allocate(64, 64), std::bad_alloc);
 }
 
 TEST(AllocatorTest, RejectsIncompleteAllocator) {

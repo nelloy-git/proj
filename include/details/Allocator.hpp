@@ -40,20 +40,28 @@ public:
 
     Allocator(const Allocator&)            = delete;
     Allocator& operator=(const Allocator&) = delete;
+    Allocator(Allocator&&)                 = delete;
+    Allocator& operator=(Allocator&&)      = delete;
+
+    ~Allocator() override = default;
 
     /* The wrapped C allocator. */
-    const ebe_allocator& get() const noexcept { return allocator_; }
+    const ebe_allocator& get() const noexcept {
+        return allocator_;
+    }
 
     /*
      * Convenience: a std::pmr::polymorphic_allocator bound to this resource,
      * e.g. for std::pmr containers or std::allocate_shared.
      */
-    std::pmr::polymorphic_allocator<std::byte> polymorphic() noexcept { return {this}; }
+    std::pmr::polymorphic_allocator<std::byte> polymorphic() noexcept {
+        return {this};
+    }
 
 private:
     void* do_allocate(std::size_t bytes, std::size_t alignment) override;
-    void do_deallocate(void* ptr, std::size_t bytes, std::size_t alignment) override;
-    bool do_is_equal(const std::pmr::memory_resource& other) const noexcept override;
+    void  do_deallocate(void* ptr, std::size_t bytes, std::size_t alignment) override;
+    bool  do_is_equal(const std::pmr::memory_resource& other) const noexcept override;
 
     ebe_allocator allocator_;
 };

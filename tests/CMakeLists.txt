@@ -14,7 +14,9 @@ set(EBE_TESTS
     AllocatorTest
     EbeHandleTest
     EbeErrorsTest
-    InternerTest
+    EbeTest
+    StringInternerTest
+    StrongTypeTest
 )
 
 foreach(test IN LISTS EBE_TESTS)

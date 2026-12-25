@@ -1,0 +1,31 @@
+---
+Checks: >
+  -*,
+  bugprone-*,
+  performance-*,
+  modernize-*,
+  cppcoreguidelines-*,
+  readability-*,
+  -modernize-use-trailing-return-type,
+  -modernize-avoid-c-arrays,
+  -cppcoreguidelines-avoid-c-arrays,
+  -cppcoreguidelines-avoid-magic-numbers,
+  -readability-magic-numbers,
+  -cppcoreguidelines-pro-bounds-pointer-arithmetic,
+  -cppcoreguidelines-pro-type-reinterpret-cast,
+  -cppcoreguidelines-owning-memory,
+  -cppcoreguidelines-avoid-non-const-global-variables,
+  -cppcoreguidelines-macro-usage,
+  -readability-identifier-length,
+  -readability-function-cognitive-complexity,
+  -readability-identifier-naming,
+  -modernize-use-nodiscard,
+  -performance-enum-size,
+  -bugprone-easily-swappable-parameters,
+  -readability-uppercase-literal-suffix,
+  -modernize-use-using,
+  -cppcoreguidelines-use-enum-class
+WarningsAsErrors: ''
+HeaderFilterRegex: '(include|src|tests)/'
+FormatStyle: file
+...
